@@ -1420,7 +1420,11 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
 
     # Multi-Session Socket Striping via Dynamic Connection Pool (3 distinct TCP sockets per DC)
     pool = await _get_dc_pool(dc_id)
+    t_pool_wait = time.time()
     session_idx = await pool.get()
+    pool_wait_ms = int((time.time() - t_pool_wait) * 1000)
+    if pool_wait_ms > 2000:
+        _log_stream(f"POOL WAIT: Chunk[off={offset // (1024*1024)}MB] waited {pool_wait_ms}ms for a DC{dc_id} pool slot", "W")
     try:
         tries = 0
         while tries < 3:
@@ -1473,7 +1477,7 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
 
                 if chunk_bytes is not None:
                     speed_mb = (len(chunk_bytes) / (1024 * 1024)) / max(0.001, (elapsed_ms / 1000.0))
-                    _log_stream(f"Chunk[off={offset // (1024*1024)}MB]: fetched {len(chunk_bytes)//1024}KB in {elapsed_ms}ms from DC{dc_id} s{session_idx} ({speed_mb:.1f} MB/s)", "I")
+                    _log_stream(f"Chunk[off={offset // (1024*1024)}MB]: fetched {len(chunk_bytes)//1024}KB in {elapsed_ms}ms from DC{dc_id} s{session_idx} ({speed_mb:.1f} MB/s) cache=net len={len(chunk_bytes)}/{limit} tries={tries + 1} pool_wait={pool_wait_ms}ms", "I")
                     return chunk_bytes
                 return None
             except asyncio.CancelledError:
@@ -1514,6 +1518,7 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
     # L1: Memory Cache
     cached = _cache_get(key)
     if cached is not None:
+        _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=ram len={len(cached)}/{limit} msg={msg_id}", "I")
         return cached
 
     # L2: Fast Local Disk Cache (0ms replay/seeking)
@@ -1525,6 +1530,7 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
                 with open(chunk_file, "rb") as f:
                     disk_bytes = f.read()
                 if disk_bytes:
+                    _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=disk len={len(disk_bytes)}/{limit} msg={msg_id}", "I")
                     _cache_put(key, disk_bytes)
                     return disk_bytes
             except Exception as e:
@@ -1609,6 +1615,12 @@ class VirtualStreamSession:
         self._closed = False
         self._eof = False
         self._is_reading = False
+        # Phase 0 instrumentation (no behaviour change): stall/first-byte/end-reason stats
+        self._created_at = time.time()
+        self._first_byte_ms: Optional[int] = None
+        self._stall_count = 0
+        self._stall_total_ms = 0
+        self._end_reason = "open"
         self._last_active = time.time()
         self.tasks = self._plan_tasks()
         self.prefetch_task: Optional[asyncio.Task] = None
@@ -1693,6 +1705,8 @@ class VirtualStreamSession:
                 return None
 
             chunk_len = len(raw_chunk)
+            if chunk_len < s_end:
+                _log_stream(f"HOLE: Stream[{self.stream_id[:8]}] msg={msg_id} off={fetch_off} chunk_len={chunk_len} needed_slice_end={s_end}", "W")
             if s_start >= chunk_len:
                 return b""
             end_idx = min(chunk_len, s_end) if s_end is not None else chunk_len
@@ -1791,10 +1805,12 @@ class VirtualStreamSession:
                 if not getattr(self, "_is_reading", False):
                     if (self.queue.qsize() > 0 or len(completed_chunks) > 0) and idle_sec > 60.0:
                         _log_stream(f"Stream[{self.stream_id[:8]}]: Abandoned stream detected ({idle_sec:.1f}s without player reads while data waiting). Terminating background prefetch.", "I")
+                        self._end_reason = "idle_kill"
                         self._closed = True
                         break
                     elif idle_sec > 90.0:
                         _log_stream(f"Stream[{self.stream_id[:8]}]: Idle timeout ({idle_sec:.1f}s without player reads). Terminating stream.", "I")
+                        self._end_reason = "idle_kill"
                         self._closed = True
                         break
 
@@ -1850,6 +1866,7 @@ class VirtualStreamSession:
                             active_tasks_map[retry_task] = t_idx
                         else:
                             print(f"[VirtualStreamSession] Task {t_idx} exhausted retries, stopping stream", flush=True)
+                            self._end_reason = "backend_eof"
                             self._closed = True
                             break
 
@@ -1891,8 +1908,13 @@ class VirtualStreamSession:
 
             # If buffer is empty and stream is active, wait for the incoming chunk
             if not self.chunk_deque and self.current_partial is None and not self._closed and not self._eof:
+                t_wait = time.time()
                 try:
                     item = await asyncio.wait_for(self.queue.get(), timeout=25.0)
+                    wait_ms = int((time.time() - t_wait) * 1000)
+                    if wait_ms > 1000:
+                        self._stall_count += 1
+                        self._stall_total_ms += wait_ms
                     self._last_active = time.time()
                     if item is None:
                         self._eof = True
@@ -1907,6 +1929,8 @@ class VirtualStreamSession:
                             if extra:
                                 self.chunk_deque.append(extra)
                 except asyncio.TimeoutError:
+                    self._stall_count += 1
+                    self._stall_total_ms += int((time.time() - t_wait) * 1000)
                     _log_stream(f"Stream[{self.stream_id[:8]}]: Temporary queue wait timeout", level="W")
                     if self.prefetch_task and self.prefetch_task.done():
                         self._eof = True
@@ -1931,6 +1955,8 @@ class VirtualStreamSession:
                     self.current_partial_offset += take
                     collected += take
                     self.bytes_read += collected
+                    if self._first_byte_ms is None and collected > 0:
+                        self._first_byte_ms = int((time.time() - self._created_at) * 1000)
                     return parts[0] if len(parts) == 1 else b"".join(parts)
 
             # Pull whole or partial chunks from deque without memmove
@@ -1948,6 +1974,8 @@ class VirtualStreamSession:
                     break
 
             self.bytes_read += collected
+            if self._first_byte_ms is None and collected > 0:
+                self._first_byte_ms = int((time.time() - self._created_at) * 1000)
             return parts[0] if len(parts) == 1 else b"".join(parts)
         finally:
             self._is_reading = False
@@ -1969,7 +1997,11 @@ class VirtualStreamSession:
     def _do_close_loop_safe(self):
         try:
             pct = (self.bytes_read * 100 / max(1, self.total_to_read))
-            _log_stream(f"Stream[{self.stream_id[:8]}]: Closed. Delivered {self.bytes_read / (1024*1024):.2f} MB of {self.total_to_read / (1024*1024):.2f} MB ({pct:.1f}%)")
+            end_reason = self._end_reason
+            if end_reason == "open":
+                end_reason = "complete" if self.bytes_read >= self.total_to_read else "client_disconnect"
+            duration_ms = int((time.time() - self._created_at) * 1000)
+            _log_stream(f"Stream[{self.stream_id[:8]}]: Closed. Delivered {self.bytes_read / (1024*1024):.2f} MB of {self.total_to_read / (1024*1024):.2f} MB ({pct:.1f}%) promised={self.total_to_read} delivered={self.bytes_read} duration={duration_ms}ms first_byte={self._first_byte_ms}ms stalls={self._stall_count}/{self._stall_total_ms}ms end_reason={end_reason} deque_chunks={len(self.chunk_deque)} queue={self.queue.qsize()}")
             self._closed = True
             self._eof = True
             if self.prefetch_task and not self.prefetch_task.done():
