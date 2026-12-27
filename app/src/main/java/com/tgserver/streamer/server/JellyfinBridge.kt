@@ -1441,12 +1441,41 @@ class JellyfinBridge(
     }
 
     private fun handleGroupingOptions(): Response {
+        // SpecialViewOptionDto ids must be the library view ids themselves:
+        // Infuse follows up with GET /Items/{id} for each option during the
+        // fresh-connect validation, so a slug like "movies" here turns into
+        // /Items/movies and a 404 that aborts the whole server add.
         val options = listOf(
-            mapOf("Name" to "Movies", "Id" to "movies"),
-            mapOf("Name" to "TV Shows", "Id" to "shows")
+            mapOf("Name" to "Movies", "Id" to libMoviesHex),
+            mapOf("Name" to "TV Shows", "Id" to libSeriesHex),
+            mapOf("Name" to "Anime", "Id" to libAnimeHex)
         )
         return jsonResponse(options)
     }
+
+    /**
+     * CollectionFolder DTO for a library root, in the same shape /UserViews
+     * returns. Used for single-item reads of a view id.
+     */
+    private fun buildLibraryFolderDto(name: String, hex: String, collectionType: String): Map<String, Any?> =
+        mapOf(
+            "Name" to name,
+            "ServerId" to serverId,
+            "Id" to hex,
+            "CollectionType" to collectionType,
+            "Type" to "CollectionFolder",
+            "IsFolder" to true,
+            "CanDelete" to false,
+            "CanDownload" to false,
+            "UserData" to mapOf(
+                "PlaybackPositionTicks" to 0L,
+                "PlayCount" to 0,
+                "IsFavorite" to false,
+                "Played" to false
+            ),
+            "ImageTags" to mapOf("Primary" to hex),
+            "BackdropImageTags" to emptyList<String>()
+        )
 
     /**
      * VirtualFolderInfo with a complete LibraryOptions object. Library Mode
@@ -1731,11 +1760,11 @@ class JellyfinBridge(
 
         var allMedia = tgClient.getAllMedia().filter { !it.isHidden }
 
-        val isMoviesView = cleanParentId == libMoviesHex || rawParentId == "lib_movies" ||
+        val isMoviesView = cleanParentId == libMoviesHex || rawParentId == "lib_movies" || cleanParentId == "movies" ||
                 (includeItemTypes.contains("movie") && !includeItemTypes.contains("series") && !includeItemTypes.contains("episode"))
-        val isSeriesView = cleanParentId == libSeriesHex || rawParentId == "lib_series" ||
+        val isSeriesView = cleanParentId == libSeriesHex || rawParentId == "lib_series" || cleanParentId == "shows" || cleanParentId == "tvshows" ||
                 (includeItemTypes.contains("series") && !includeItemTypes.contains("movie"))
-        val isAnimeView = cleanParentId == libAnimeHex || rawParentId == "lib_anime"
+        val isAnimeView = cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime"
 
         val latestItems: List<Map<String, Any?>> = when {
             isMoviesView -> {
@@ -1951,7 +1980,7 @@ class JellyfinBridge(
             }
 
             // 1. LOCKED MOVIE PIPELINE: Movies Folder / View (Deduplicated multi-versions)
-            cleanParentId == libMoviesHex || rawParentId == "lib_movies" ||
+            cleanParentId == libMoviesHex || rawParentId == "lib_movies" || cleanParentId == "movies" ||
                     (cleanParentId.isBlank() && isMovieQuery && !isSeriesQuery && !isEpisodeQuery) -> {
                 val movies = allMedia.filter { isMovie(it) }.distinctBy { getMovieKey(it) }
                 val total = movies.size
@@ -1993,7 +2022,7 @@ class JellyfinBridge(
                         } else emptyList()
                     }
                     // Anime Library Sync
-                    cleanParentId == libAnimeHex || rawParentId == "lib_anime" -> {
+                    cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime" -> {
                         showsByHex.values.filter { it.isAnime }.flatMap { show ->
                             show.allEpisodes.map { ep ->
                                 val s = show.seasons[ep.season ?: 1] ?: show.seasons.values.first()
@@ -2022,7 +2051,7 @@ class JellyfinBridge(
                 if (targetSeries.isNotBlank() && targetSeries != libSeriesHex && targetSeries != libAnimeHex) {
                     return handleShowSeasons(targetSeries, localIp, port, isInfuse)
                 }
-                val shows = if (cleanParentId == libAnimeHex || rawParentId == "lib_anime") {
+                val shows = if (cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime") {
                     showsByHex.values.filter { it.isAnime }
                 } else {
                     showsByHex.values.filter { !it.isAnime }
@@ -2050,7 +2079,7 @@ class JellyfinBridge(
             }
 
             // 5. TV Shows Folder / View (Returns Series overview cards)
-            cleanParentId == libSeriesHex || rawParentId == "lib_series" ||
+            cleanParentId == libSeriesHex || rawParentId == "lib_series" || cleanParentId == "shows" || cleanParentId == "tvshows" ||
                     (cleanParentId.isBlank() && isSeriesQuery && !isMovieQuery) -> {
                 val shows = showsByHex.values.filter { !it.isAnime }
                 val total = shows.size
@@ -2059,7 +2088,7 @@ class JellyfinBridge(
             }
 
             // 6. Anime Folder / View
-            cleanParentId == libAnimeHex || rawParentId == "lib_anime" -> {
+            cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime" -> {
                 val shows = showsByHex.values.filter { it.isAnime }
                 val total = shows.size
                 val paged = shows.drop(startIndex).take(limit).map { buildSeriesDto(it, localIp, port, isInfuse) }
@@ -2179,45 +2208,24 @@ class JellyfinBridge(
 
     private fun handleGetSingleItem(itemId: String, localIp: String, port: Int, isInfuse: Boolean = false): Response {
         val cleanId = itemId.replace("-", "").lowercase().trim()
-        val rawId = fromHexId(cleanId)
 
-        // 1. Library Root Folders
-        if (rawId == "lib_movies" || cleanId == libMoviesHex) {
-            return jsonResponse(
-                mapOf(
-                    "Name" to "Movies",
-                    "ServerId" to serverId,
-                    "Id" to libMoviesHex,
-                    "Type" to "CollectionFolder",
-                    "IsFolder" to true,
-                    "ImageTags" to mapOf("Primary" to libMoviesHex)
-                )
-            )
+        // 1. Library Root Folders. The slug aliases ("movies", "shows",
+        // "tvshows", "anime") are checked before fromHexId() on purpose:
+        // Infuse requests /Items/movies during fresh-connect validation
+        // (it echoes the grouping-option id), and fromHexId() would build
+        // the whole TV index first, which took ~19s on a cold server and
+        // still ended in a 404 that aborted the server add.
+        if (cleanId == "movies" || cleanId == "lib_movies" || cleanId == libMoviesHex) {
+            return jsonResponse(buildLibraryFolderDto("Movies", libMoviesHex, "movies"))
         }
-        if (rawId == "lib_series" || cleanId == libSeriesHex) {
-            return jsonResponse(
-                mapOf(
-                    "Name" to "TV Shows",
-                    "ServerId" to serverId,
-                    "Id" to libSeriesHex,
-                    "Type" to "CollectionFolder",
-                    "IsFolder" to true,
-                    "ImageTags" to mapOf("Primary" to libSeriesHex)
-                )
-            )
+        if (cleanId == "shows" || cleanId == "tvshows" || cleanId == "lib_series" || cleanId == libSeriesHex) {
+            return jsonResponse(buildLibraryFolderDto("TV Shows", libSeriesHex, "tvshows"))
         }
-        if (rawId == "lib_anime" || cleanId == libAnimeHex) {
-            return jsonResponse(
-                mapOf(
-                    "Name" to "Anime",
-                    "ServerId" to serverId,
-                    "Id" to libAnimeHex,
-                    "Type" to "CollectionFolder",
-                    "IsFolder" to true,
-                    "ImageTags" to mapOf("Primary" to libAnimeHex)
-                )
-            )
+        if (cleanId == "anime" || cleanId == "lib_anime" || cleanId == libAnimeHex) {
+            return jsonResponse(buildLibraryFolderDto("Anime", libAnimeHex, "tvshows"))
         }
+
+        val rawId = fromHexId(cleanId)
 
         val singleCat = catalogRepo.getCatalogs().find { toHexId("cat_${it.id}") == cleanId || "cat_${it.id}" == rawId || it.id == cleanId }
         if (singleCat != null) {
