@@ -947,7 +947,7 @@ class JellyfinBridge(
                     jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
                 }
                 lowerUri == "/branding/configuration" -> {
-                    jsonResponse(mapOf("CustomCss" to "", "SplashscreenEnabled" to false))
+                    jsonResponse(mapOf("LoginDisclaimer" to "", "CustomCss" to "", "SplashscreenEnabled" to false))
                 }
                 lowerUri == "/branding/css" -> {
                     NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "text/css", "")
@@ -997,6 +997,7 @@ class JellyfinBridge(
 
         if (!isPublic) {
             info["OperatingSystemDisplayName"] = "Android / Linux"
+            info["PackageName"] = "Jellyfin.Server"
             info["HasPendingRestart"] = false
             info["IsShuttingDown"] = false
             info["SupportsLibraryMonitor"] = true
@@ -1064,7 +1065,35 @@ class JellyfinBridge(
             "AllowClientLogUpload" to false,
             "DummyChapterDuration" to 300,
             "ResourcePath" to "",
-            "FindMetadataFromHiddenPaths" to false
+            "FindMetadataFromHiddenPaths" to false,
+            "EnableLegacyAuthorization" to false,
+            "ActivityLogRetentionDays" to 30,
+            "MinResumePct" to 5,
+            "MaxResumePct" to 90,
+            "MinResumeDurationSeconds" to 300,
+            "RemoteClientBitrateLimit" to 0,
+            "EnableFolderView" to false,
+            "DisplaySpecialsWithinSeasons" to false,
+            "PluginRepositories" to listOf(
+                mapOf(
+                    "Name" to "Jellyfin Stable",
+                    "Url" to "https://repo.jellyfin.org/files/plugin/manifest.json",
+                    "Enabled" to true
+                ),
+                mapOf(
+                    "Name" to "Firecore",
+                    "Url" to "https://files.firecore.com/jellyfin/manifest.json",
+                    "Enabled" to true
+                )
+            ),
+            "CorsHosts" to listOf("*"),
+            "PathSubstitutions" to emptyList<String>(),
+            "EnableLibraryMonitor" to true,
+            "LibraryScanFanoutConcurrency" to 0,
+            "LibraryMetadataRefreshConcurrency" to 0,
+            "AllowSegmentDeletion" to false,
+            "EnableAudioNormalization" to false,
+            "EnableVideoAudioNormalization" to false
         )
         return jsonResponse(config)
     }
@@ -1096,6 +1125,7 @@ class JellyfinBridge(
                 "RememberAudioSelections" to true,
                 "RememberSubtitleSelections" to true,
                 "EnableNextEpisodeAutoPlay" to true,
+                "EnableLocalPassword" to false,
                 "AudioLanguagePreference" to "eng",
                 "CastReceiverId" to ""
             ),
@@ -1291,6 +1321,14 @@ class JellyfinBridge(
         "LibraryOptions" to mapOf(
             "Enabled" to true,
             "EnablePhotos" to true,
+            "EnableInternetProviders" to false,
+            "EnableLUFSScan" to false,
+            "SaveTrickplayWithMedia" to false,
+            "AutomaticallyAddToCollection" to false,
+            "PreferNonstandardArtistsTag" to false,
+            "UseCustomTagDelimiters" to false,
+            "CustomTagDelimiters" to emptyList<String>(),
+            "DelimiterWhitelist" to emptyList<String>(),
             "EnableRealtimeMonitor" to false,
             "EnableChapterImageExtraction" to false,
             "ExtractChapterImagesDuringLibraryScan" to false,
