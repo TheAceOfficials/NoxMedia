@@ -1938,7 +1938,12 @@ class VirtualStreamSession:
             active_tasks_map: Dict[asyncio.Task, Dict[str, Any]] = {}
             task_retries: Dict[int, int] = {}
             hedged_task_idxs: Set[int] = set()
-            HEDGE_AFTER_SEC = 2.75
+            # Fixed threshold, deliberately above normal chunk latency:
+            # measured median 2.46s / p90 3.80s, so the old 2.75s hedged
+            # roughly every third chunk (38 starts, 13 wins) and wasted
+            # bandwidth on duplicates during a deficit. 4.5s keeps the
+            # hedge for genuine tail cases only.
+            HEDGE_AFTER_SEC = 4.5
 
             def _track(task: asyncio.Task, idx: int, hedge: bool = False):
                 self.active_tasks.add(task)
@@ -1998,7 +2003,7 @@ class VirtualStreamSession:
                 done, _ = await asyncio.wait(active_tasks_map.keys(), timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
 
                 # Hedged head chunk: if the chunk blocking emit has been in
-                # flight >2.75s while the player has nothing buffered, race
+                # flight >4.5s while the player has nothing buffered, race
                 # a duplicate fetch on another session (pool has a dedicated
                 # extra token for this). Only the head chunk, once per chunk:
                 # hedging everything would waste bandwidth in a deficit.
