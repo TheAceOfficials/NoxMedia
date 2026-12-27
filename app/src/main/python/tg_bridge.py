@@ -1939,12 +1939,15 @@ class VirtualStreamSession:
                 # Only check idle timeout if the player is NOT currently inside read_bytes
                 idle_sec = time.time() - self._last_active
                 if not getattr(self, "_is_reading", False):
-                    if (self.queue.qsize() > 0 or len(completed_chunks) > 0) and idle_sec > 60.0:
+                    # 10 minutes, not 60s: pausing a movie is normal, and a
+                    # paused stream holds only its bounded buffer window.
+                    # Killing at 60s forced a truncated resume.
+                    if (self.queue.qsize() > 0 or len(completed_chunks) > 0) and idle_sec > 600.0:
                         _log_stream(f"Stream[{self.stream_id[:8]}]: Abandoned stream detected ({idle_sec:.1f}s without player reads while data waiting). Terminating background prefetch.", "I")
                         self._end_reason = "idle_kill"
                         self._closed = True
                         break
-                    elif idle_sec > 90.0:
+                    elif idle_sec > 660.0:
                         _log_stream(f"Stream[{self.stream_id[:8]}]: Idle timeout ({idle_sec:.1f}s without player reads). Terminating stream.", "I")
                         self._end_reason = "idle_kill"
                         self._closed = True
