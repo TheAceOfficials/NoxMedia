@@ -220,6 +220,50 @@ def _pool_release(dc_id: int, pool: asyncio.Queue, session_idx: int):
 
 # NOTE: per-DC concurrency is capped by the session pool tokens above
 # (session count + 1 hedge slot concurrent GetFile per DC).
+
+# Global fetch budget across all streams and DCs. Pool tokens cap each
+# DC, but several pipelines (or files on different DCs) could still run
+# far more concurrent GetFile calls than the configured session count.
+# Measured 27 Dec 2026: orphan pipelines duplicated 40 of 173 chunk
+# fetches. Every network fetch now takes a global slot first
+# (sessions + 1, so the hedge slot is included), then a pool token.
+_global_fetch_inflight: int = 0
+_global_fetch_waiters: deque = deque()
+
+async def _acquire_global_fetch_budget():
+    global _global_fetch_inflight
+    if _global_fetch_inflight < _desired_pool_tokens() and not _global_fetch_waiters:
+        _global_fetch_inflight += 1
+        return
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    _global_fetch_waiters.append(fut)
+    t_wait = time.time()
+    try:
+        await fut
+    except asyncio.CancelledError:
+        try:
+            _global_fetch_waiters.remove(fut)
+        except ValueError:
+            pass
+        if fut.done() and not fut.cancelled():
+            # Slot was transferred to us but we were cancelled before
+            # resuming: hand it on instead of leaking it.
+            _release_global_fetch_budget()
+        raise
+    wait_ms = int((time.time() - t_wait) * 1000)
+    if wait_ms > 2000:
+        _log_stream(f"GLOBAL BUDGET WAIT: waited {wait_ms}ms for a fetch slot (inflight={_global_fetch_inflight}/{_desired_pool_tokens()})", "W")
+
+def _release_global_fetch_budget():
+    global _global_fetch_inflight
+    while _global_fetch_waiters:
+        fut = _global_fetch_waiters.popleft()
+        if not fut.done():
+            # Transfer the slot directly; inflight count is unchanged.
+            fut.set_result(None)
+            return
+    _global_fetch_inflight = max(0, _global_fetch_inflight - 1)
 _channel_peer_lock = asyncio.Lock()
 _resolved_channels: Dict[int, int] = {}
 _file_id_lock = asyncio.Lock()
@@ -299,18 +343,26 @@ def _save_chunk_to_disk_sync(chat_id: int, msg_id: int, fetch_off: int, limit: i
 # are best-effort — when the queue is full the write is dropped, streaming
 # never blocks on cache.
 _disk_write_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="DiskCacheWrite")
-_DISK_WRITE_QUEUE_MAX = 8
+_DISK_WRITE_QUEUE_MAX = 16
 _disk_write_pending = 0
+_disk_write_pending_keys = set()
 _disk_write_lock = threading.Lock()
 
 def _save_chunk_to_disk(chat_id: int, msg_id: int, fetch_off: int, limit: int, data: bytes):
     global _disk_write_pending
     if not _disk_cache_dir or _disk_cache_max_mb <= 0:
         return
+    write_key = (chat_id, msg_id, fetch_off, limit)
     with _disk_write_lock:
+        # Duplicate pipelines/hedges must not queue duplicate writes of
+        # the same chunk and crowd out unique chunks (dropped writes
+        # later become duplicate network fetches after RAM eviction).
+        if write_key in _disk_write_pending_keys:
+            return
         if _disk_write_pending >= _DISK_WRITE_QUEUE_MAX:
             return
         _disk_write_pending += 1
+        _disk_write_pending_keys.add(write_key)
     def _job():
         global _disk_write_pending
         try:
@@ -318,11 +370,13 @@ def _save_chunk_to_disk(chat_id: int, msg_id: int, fetch_off: int, limit: int, d
         finally:
             with _disk_write_lock:
                 _disk_write_pending -= 1
+                _disk_write_pending_keys.discard(write_key)
     try:
         _disk_write_executor.submit(_job)
     except Exception:
         with _disk_write_lock:
             _disk_write_pending -= 1
+            _disk_write_pending_keys.discard(write_key)
 
 def _prune_disk_cache():
     try:
@@ -1653,6 +1707,17 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
                 print(f"[DiskCache] Read error: {e}")
 
     if force_network:
+        # If the original fetch already landed (or the chunk reached the
+        # cache while the hedge was being set up), reuse it instead of
+        # burning a second network fetch on the same bytes.
+        entry = _pending_fetches.get(key)
+        if entry is not None and entry[0].done() and not entry[0].cancelled():
+            try:
+                done_chunk = entry[0].result()
+            except Exception:
+                done_chunk = None
+            if done_chunk:
+                return done_chunk[:expected_len] if expected_len is not None and len(done_chunk) > expected_len else done_chunk
         # Hedged duplicate fetch: bypass dedup so this runs as a second,
         # independent network fetch racing the original. Cache checks above
         # still apply, and length validation/cache-put inside
@@ -1689,7 +1754,18 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
                 _pending_fetches.pop(key, None)
 
 async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, key: Tuple[int, int, int], expected_len: Optional[int] = None) -> Optional[bytes]:
+    # Another pipeline/hedge may have cached this chunk after our caller
+    # checked: never fetch the same bytes twice when they are in RAM.
+    cached = _cache_get(key)
+    if cached is not None and (expected_len is None or len(cached) >= expected_len):
+        return cached[:expected_len] if expected_len is not None and len(cached) > expected_len else cached
+    await _acquire_global_fetch_budget()
     try:
+        # Re-check after waiting for a slot: the winner may have cached
+        # the chunk while this fetch queued behind the global budget.
+        cached = _cache_get(key)
+        if cached is not None and (expected_len is None or len(cached) >= expected_len):
+            return cached[:expected_len] if expected_len is not None and len(cached) > expected_len else cached
         file_id_obj = await _resolve_file_id(client, chat_id, msg_id)
         if not file_id_obj:
             return None
@@ -1708,6 +1784,8 @@ async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fet
     except Exception as e:
         print(f"[ChunkFetch] Error fetching chunk {key}: {e}")
         return None
+    finally:
+        _release_global_fetch_budget()
 
 def _stream_is_abandoned(session, now: float, completed_count: int = 0) -> bool:
     if getattr(session, "_is_reading", False) or getattr(session, "_closed", False):
