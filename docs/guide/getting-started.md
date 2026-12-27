@@ -199,11 +199,11 @@ NoxMedia integrates directly with [Firecore Infuse](https://firecore.com/infuse)
 - **Password**: *(leave blank)*
 
 > [!IMPORTANT]
-> **Use Direct Mode in Infuse.**
-> Browse media via the **Files** tab. Avoid enabling full background library crawling under Infuse Settings -> Library. Direct Mode queries metadata on-demand with zero-latency response times.
+> **Turn Library Mode ON in Infuse for the better experience.**
+> The bridge supports Infuse Library Mode and InfuseSync natively for fast incremental library sync, shelves and watched-state sync. Direct Mode (the **Files** tab) also works if you prefer browsing folders.
 
 ### Pinned Home Screen Favorites
-1. Open the **Files** tab in Infuse or server view in Vesper and select your NoxMedia server.
+1. Open the **Library** in Infuse (or server view in Vesper) and select your NoxMedia server.
 2. Locate any custom shelf (e.g., *Murder Mystery Dark*).
 3. Long-press or click the **Star** icon to favorite.
 4. The shelf will appear as a dedicated horizontal row on your Apple TV or iOS Home Screen.
