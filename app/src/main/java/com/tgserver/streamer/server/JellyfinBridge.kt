@@ -617,7 +617,18 @@ class JellyfinBridge(
                 u.startsWith("/scheduledtasks") ||
                 u.startsWith("/playback") ||
                 u.startsWith("/infusesync") ||
-                u.startsWith("/environment")
+                u.startsWith("/environment") ||
+                u.startsWith("/plugins") ||
+                u.startsWith("/genres") ||
+                u.startsWith("/musicgenres") ||
+                u.startsWith("/studios") ||
+                u.startsWith("/persons") ||
+                u.startsWith("/artists") ||
+                u.startsWith("/playlists") ||
+                u.startsWith("/collections") ||
+                u.startsWith("/years") ||
+                u.startsWith("/devices") ||
+                u.startsWith("/syncplay")
     }
 
     /**
@@ -675,9 +686,16 @@ class JellyfinBridge(
                 lowerUri == "/system/endpoint" -> {
                     jsonResponse(mapOf("LocalAddress" to "http://$localIp:${config.port}", "IsInNetwork" to true))
                 }
+                lowerUri == "/system/ping" -> {
+                    NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "text/plain", "Jellyfin Server")
+                }
 
                 // ================= 2. Authentication & User Profile =================
                 lowerUri == "/users/public" -> {
+                    handleUsersPublic()
+                }
+                lowerUri == "/users" -> {
+                    // Real server returns a bare array of UserDto here.
                     handleUsersPublic()
                 }
                 lowerUri == "/users/authenticatebyname" -> {
@@ -700,6 +718,11 @@ class JellyfinBridge(
                 }
                 lowerUri.startsWith("/library/virtualfolders") -> {
                     handleVirtualFolders(isInfuse)
+                }
+                lowerUri.startsWith("/library/mediafolders") -> {
+                    // Library Mode clients enumerate media folders during the
+                    // connect/sync flow; same QueryResult shape as user views.
+                    handleViews(isInfuse)
                 }
                 lowerUri == "/libraries/availableoptions" -> {
                     jsonResponse(
@@ -863,6 +886,18 @@ class JellyfinBridge(
                 }
 
                 // ================= 11. Sessions, Capabilities & Sync Stubs =================
+                lowerUri == "/sessions" -> {
+                    // Real server returns a bare array of SessionInfoDto.
+                    jsonResponse(
+                        listOf(
+                            buildSessionInfo(
+                                defaultUserName,
+                                session.remoteIpAddress,
+                                parseClientAuthHeader(headers)
+                            )
+                        )
+                    )
+                }
                 lowerUri.startsWith("/sessions/playing") -> {
                     noContentResponse()
                 }
@@ -873,10 +908,36 @@ class JellyfinBridge(
                     handleDisplayPreferences()
                 }
                 lowerUri.startsWith("/localization") -> {
-                    jsonResponse(emptyList<Any>())
+                    handleLocalization(lowerUri)
                 }
                 lowerUri == "/quickconnect/enabled" -> {
                     jsonResponse(false)
+                }
+                lowerUri.startsWith("/quickconnect") -> {
+                    // QuickConnect is disabled; answer in-shape instead of the
+                    // generic Items object so strict decoders do not fail.
+                    if (lowerUri.endsWith("/initiate")) {
+                        jsonResponse(mapOf("Secret" to "", "Code" to ""))
+                    } else {
+                        jsonResponse(mapOf("Authenticated" to false))
+                    }
+                }
+                lowerUri.startsWith("/plugins") -> {
+                    jsonResponse(emptyList<Any>())
+                }
+                lowerUri.startsWith("/devices") -> {
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
+                lowerUri.startsWith("/syncplay") -> {
+                    jsonResponse(emptyList<Any>())
+                }
+                lowerUri.startsWith("/genres") || lowerUri.startsWith("/musicgenres") ||
+                        lowerUri.startsWith("/studios") || lowerUri.startsWith("/persons") ||
+                        lowerUri.startsWith("/artists") || lowerUri.startsWith("/playlists") ||
+                        lowerUri.startsWith("/collections") || lowerUri.startsWith("/years") -> {
+                    // Library-sync enumeration endpoints: empty QueryResult in
+                    // the correct shape instead of a static-asset 404.
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
                 }
                 lowerUri == "/branding/configuration" -> {
                     jsonResponse(mapOf("CustomCss" to "", "SplashscreenEnabled" to false))
@@ -1202,55 +1263,147 @@ class JellyfinBridge(
         return jsonResponse(options)
     }
 
+    /**
+     * VirtualFolderInfo with a complete LibraryOptions object. Library Mode
+     * clients read this during the connect flow to enumerate libraries;
+     * RefreshProgress is a double on the real server.
+     */
+    private fun buildVirtualFolder(
+        name: String,
+        location: String,
+        collectionType: String,
+        itemHex: String
+    ): Map<String, Any?> = mapOf(
+        "Name" to name,
+        "Locations" to listOf(location),
+        "CollectionType" to collectionType,
+        "LibraryOptions" to mapOf(
+            "Enabled" to true,
+            "EnablePhotos" to true,
+            "EnableRealtimeMonitor" to false,
+            "EnableChapterImageExtraction" to false,
+            "ExtractChapterImagesDuringLibraryScan" to false,
+            "EnableTrickplayImageExtraction" to false,
+            "ExtractTrickplayImagesDuringLibraryScan" to false,
+            "PathInfos" to listOf(mapOf("Path" to location, "NetworkPath" to "")),
+            "SaveLocalMetadata" to false,
+            "EnableAutomaticSeriesGrouping" to true,
+            "PreferredMetadataLanguage" to "en",
+            "MetadataCountryCode" to "US",
+            "SeasonZeroDisplayName" to "Specials",
+            "AutomaticRefreshIntervalDays" to 0,
+            "EnableEmbeddedTitles" to false,
+            "EnableEmbeddedExtrasTitles" to false,
+            "EnableEmbeddedEpisodeInfos" to false,
+            "AllowEmbeddedSubtitles" to "AllowAll",
+            "SkipSubtitlesIfEmbeddedSubtitlesPresent" to false,
+            "SkipSubtitlesIfAudioTrackMatches" to false,
+            "SubtitleDownloadLanguages" to emptyList<String>(),
+            "RequirePerfectSubtitleMatch" to false,
+            "SaveSubtitlesWithMedia" to false,
+            "SaveLyricsWithMedia" to false,
+            "DisabledSubtitleFetchers" to emptyList<String>(),
+            "SubtitleFetcherOrder" to emptyList<String>(),
+            "DisabledMediaSegmentProviders" to emptyList<String>(),
+            "MediaSegmentProviderOrder" to emptyList<String>(),
+            "LocalMetadataReaderOrder" to emptyList<String>(),
+            "DisabledLocalMetadataReaders" to emptyList<String>(),
+            "MetadataSavers" to emptyList<String>(),
+            "TypeOptions" to emptyList<String>(),
+            "DisabledLyricFetchers" to emptyList<String>(),
+            "LyricFetcherOrder" to emptyList<String>()
+        ),
+        "ItemId" to itemHex,
+        "PrimaryImageItemId" to itemHex,
+        "RefreshProgress" to 0.0,
+        "RefreshStatus" to "Idle"
+    )
+
     private fun handleVirtualFolders(isInfuse: Boolean = false): Response {
         val folders = mutableListOf(
-            mapOf(
-                "Name" to "Movies",
-                "Locations" to listOf("/media/movies"),
-                "CollectionType" to "movies",
-                "ItemId" to libMoviesHex,
-                "Guid" to libMoviesHex,
-                "RefreshProgress" to 0,
-                "RefreshStatus" to "Idle"
-            ),
-            mapOf(
-                "Name" to "TV Shows",
-                "Locations" to listOf("/media/tvshows"),
-                "CollectionType" to "tvshows",
-                "ItemId" to libSeriesHex,
-                "Guid" to libSeriesHex,
-                "RefreshProgress" to 0,
-                "RefreshStatus" to "Idle"
-            ),
-            mapOf(
-                "Name" to "Anime",
-                "Locations" to listOf("/media/anime"),
-                "CollectionType" to "tvshows",
-                "ItemId" to libAnimeHex,
-                "Guid" to libAnimeHex,
-                "RefreshProgress" to 0,
-                "RefreshStatus" to "Idle"
-            )
+            buildVirtualFolder("Movies", "/media/movies", "movies", libMoviesHex),
+            buildVirtualFolder("TV Shows", "/media/tvshows", "tvshows", libSeriesHex),
+            buildVirtualFolder("Anime", "/media/anime", "tvshows", libAnimeHex)
         )
         if (isInfuse) {
             val customCats = catalogRepo.getCatalogs().filter { !it.isHidden }
             for (cat in customCats) {
                 val catHex = toHexId("cat_${cat.id}")
                 val colType = if (cat.filter.mediaType == "series") "tvshows" else "movies"
-                folders.add(
-                    mapOf(
-                        "Name" to cat.name,
-                        "Locations" to listOf("/media/${cat.name}"),
-                        "CollectionType" to colType,
-                        "ItemId" to catHex,
-                        "Guid" to catHex,
-                        "RefreshProgress" to 0,
-                        "RefreshStatus" to "Idle"
-                    )
-                )
+                folders.add(buildVirtualFolder(cat.name, "/media/${cat.name}", colType, catHex))
             }
         }
         return jsonResponse(folders)
+    }
+
+    /**
+     * Localization endpoints return typed lists on the real server; an empty
+     * list is valid, but provide the common entries so clients that build
+     * pickers from them during connect do not see a broken server.
+     */
+    private fun handleLocalization(lowerUri: String): Response {
+        return when {
+            lowerUri.endsWith("/cultures") -> jsonResponse(
+                listOf(
+                    mapOf(
+                        "Name" to "en-US",
+                        "DisplayName" to "English (United States)",
+                        "TwoLetterISOLanguageName" to "en",
+                        "ThreeLetterISOLanguageName" to "eng",
+                        "ThreeLetterISOLanguageNames" to listOf("eng")
+                    ),
+                    mapOf(
+                        "Name" to "hi-IN",
+                        "DisplayName" to "Hindi (India)",
+                        "TwoLetterISOLanguageName" to "hi",
+                        "ThreeLetterISOLanguageName" to "hin",
+                        "ThreeLetterISOLanguageNames" to listOf("hin")
+                    )
+                )
+            )
+            lowerUri.endsWith("/countries") -> jsonResponse(
+                listOf(
+                    mapOf(
+                        "Name" to "US",
+                        "DisplayName" to "United States",
+                        "TwoLetterISORegionName" to "US",
+                        "ThreeLetterISORegionName" to "USA"
+                    ),
+                    mapOf(
+                        "Name" to "IN",
+                        "DisplayName" to "India",
+                        "TwoLetterISORegionName" to "IN",
+                        "ThreeLetterISORegionName" to "IND"
+                    )
+                )
+            )
+            lowerUri.endsWith("/parentalratings") -> jsonResponse(
+                listOf(
+                    mapOf(
+                        "Name" to "TV-Y",
+                        "Value" to 0,
+                        "RatingScore" to mapOf("Score" to 0, "SubScore" to 0)
+                    ),
+                    mapOf(
+                        "Name" to "TV-PG",
+                        "Value" to 7,
+                        "RatingScore" to mapOf("Score" to 7, "SubScore" to 0)
+                    ),
+                    mapOf(
+                        "Name" to "TV-MA",
+                        "Value" to 14,
+                        "RatingScore" to mapOf("Score" to 14, "SubScore" to 0)
+                    )
+                )
+            )
+            else -> jsonResponse(
+                // /Localization/Options
+                listOf(
+                    mapOf("Name" to "en-US", "Value" to "en-US"),
+                    mapOf("Name" to "hi-IN", "Value" to "hi-IN")
+                )
+            )
+        }
     }
 
     private fun handleViews(isInfuse: Boolean = false): Response {
