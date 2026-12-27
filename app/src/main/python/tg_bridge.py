@@ -111,9 +111,9 @@ def _format_auth_error(e: Exception) -> str:
     if "AUTH_KEY_UNREGISTERED" in msg or "SESSION_REVOKED" in msg:
         return "Session expired. Please request a new code."
     if "FLOOD_WAIT" in msg:
-        m = re.search(r'(\d+)', msg)
-        sec = m.group(1) if m else "some"
-        return f"Too many attempts. Please wait {sec} seconds."
+        # e.value holds the real wait; regex on the message picks up the 420 error code
+        sec = getattr(e, "value", None)
+        return f"Too many attempts. Please wait {sec if isinstance(sec, int) and sec > 0 else 'some'} seconds."
     # Strip raw MTProto noise: 'Telegram says: [400 Bad Request] - [400 ...]'
     clean = re.sub(r'Telegram says: \[\d+ [^\]]+\] - \[\d+ ([^\]]+)\]', r'\1', msg)
     clean = re.sub(r'\(caused by "[^"]+"\)', '', clean).strip()
@@ -1500,8 +1500,10 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
                         file_id_obj = refreshed
                         location = _get_location_from_file_id(refreshed)
                 elif "FloodWait" in type(e).__name__ or "flood" in err_str.lower():
-                    m = re.search(r'(\d+)', err_str)
-                    w = int(m.group(1)) if m else 3
+                    # e.value is the real wait seconds; regex on the message matched the
+                    # 420 error code, sleeping a pool slot for 420s on every flood.
+                    raw_w = getattr(e, "value", None)
+                    w = min(raw_w, 60) if isinstance(raw_w, int) and raw_w > 0 else 3
                     _log_stream(f"⚠️ FLOOD WAIT: Sleeping {w}s on DC{dc_id} s{session_idx}", "W")
                     await asyncio.sleep(w + 0.5)
                 elif any(x in err_str for x in ["AuthKey", "SessionRevoked", "ConnectionReset", "BrokenPipe", "Bad file descriptor", "OSError"]):
