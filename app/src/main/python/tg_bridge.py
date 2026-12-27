@@ -1700,11 +1700,12 @@ async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fet
         return None
 
 class VirtualStreamSession:
-    def __init__(self, client: Client, chat_id: int, parts: List[Dict[str, Any]], start_byte: int, end_byte: int, stream_id: str = "", is_probe: bool = False):
+    def __init__(self, client: Client, chat_id: int, parts: List[Dict[str, Any]], start_byte: int, end_byte: int, stream_id: str = "", is_probe: bool = False, client_key: str = ""):
         self.stream_id = stream_id or str(uuid.uuid4())
         self.client = client
         self.chat_id = chat_id
         self.is_probe = bool(is_probe)
+        self.client_key = str(client_key or "")
         # Dynamically sort parts by partNumber and compute cumStart from sizeBytes reliably
         sorted_parts = sorted(parts, key=lambda p: int(p.get("partNumber", 1)))
         running_cum = 0
@@ -2246,7 +2247,7 @@ class VirtualStreamSession:
         except Exception as e:
             print(f"[VirtualStreamSession._do_close_loop_safe] Error: {e}", flush=True)
 
-def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, parts_json: str, start_byte: int, end_byte: int, is_probe: bool = False) -> str:
+def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, parts_json: str, start_byte: int, end_byte: int, is_probe: bool = False, client_key: str = "") -> str:
     """
     Initializes a virtual byte stream with concurrent pre-buffering and returns a unique stream_id.
     Supports concurrent HTTP 206 range requests (header demuxing, cues indexing, and playback).
@@ -2270,9 +2271,25 @@ def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, pa
 
         stream_id = str(uuid.uuid4())
         _log_stream(f"create_stream: id={stream_id[:8]}, chat={chat_id}, range={start_byte}-{end_byte} ({(end_byte - start_byte + 1)/(1024*1024):.2f}MB), parts={len(parts)}, is_probe={bool(is_probe)}")
-        session = VirtualStreamSession(client, int(chat_id), parts, int(start_byte), int(end_byte), stream_id=stream_id, is_probe=bool(is_probe))
-        session.start_prefetch()
+        session = VirtualStreamSession(client, int(chat_id), parts, int(start_byte), int(end_byte), stream_id=stream_id, is_probe=bool(is_probe), client_key=str(client_key or ""))
+        # Single playback pipeline per client, enforced here in the event
+        # loop so racing HTTP requests cannot both survive: a new
+        # non-probe stream closes every earlier non-probe stream from the
+        # same client. Sequential range players (Infuse) otherwise leave
+        # orphan pipelines prefetching against the same pool tokens.
+        # No await between this check and registration, so it is atomic
+        # with respect to other create_stream coroutines. Probes are
+        # exempt and never supersede playback.
+        if not session.is_probe and session.client_key:
+            for old_id, old in list(_active_streams.items()):
+                if (old_id != stream_id and not getattr(old, "is_probe", False)
+                        and getattr(old, "client_key", "") == session.client_key):
+                    _log_stream(f"Stream[{old_id[:8]}]: Superseded by new playback stream {stream_id[:8]} from same client, closing orphan pipeline", "W")
+                    _active_streams.pop(old_id, None)
+                    old._end_reason = "superseded"
+                    old._do_close_loop_safe()
         _active_streams[stream_id] = session
+        session.start_prefetch()
         return stream_id
 
     try:
