@@ -2227,7 +2227,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                                     }
                                 }
 
-                                // Recommendation card (Library Mode Off)
+                                // Recommendation card (Library Mode On)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2244,7 +2244,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = "Turn Library Mode OFF in Infuse server settings for instant direct folder navigation and zero sync wait times.",
+                                            text = "Turn Library Mode ON in Infuse server settings for the better experience, with full library sync, shelves and InfuseSync support.",
                                             color = TextSecondary,
                                             fontSize = 10.5.sp,
                                             lineHeight = 15.sp
