@@ -1416,10 +1416,17 @@ class LocalHttpServer(
         StreamLog.i(TAG, "[iOS-Stream] >>> Incoming iOS Video Request: [${session.method}] $uri")
         StreamLog.i(TAG, "[iOS-Stream] Range: '${rangeHeader ?: "none"}', UA: '$userAgent', Client: '$clientIp'")
 
-        // Log non-range headers for deep Apple handshake diagnostics
+        // Log non-range headers for deep Apple handshake diagnostics.
+        // Sensitive values are redacted: Infuse sends an Authorization
+        // token that previously landed in exported logs verbatim.
         for ((k, v) in headers) {
             if (!k.equals("range", ignoreCase = true) && !k.equals("user-agent", ignoreCase = true)) {
-                StreamLog.d(TAG, "[iOS-Stream] Header: $k = $v")
+                val sensitive = k.contains("authorization", ignoreCase = true) ||
+                    k.contains("cookie", ignoreCase = true) ||
+                    k.contains("token", ignoreCase = true) ||
+                    k.contains("api-key", ignoreCase = true) ||
+                    k.contains("apikey", ignoreCase = true)
+                StreamLog.d(TAG, "[iOS-Stream] Header: $k = ${if (sensitive) "<redacted>" else v}")
             }
         }
 
