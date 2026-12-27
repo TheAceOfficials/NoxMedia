@@ -175,6 +175,16 @@ _STREAM_SESSION_COUNT_DEFAULT = 6
 _STREAM_SESSION_COUNT_MIN = 3
 _STREAM_SESSION_COUNT_MAX = 8
 _stream_session_count: int = _STREAM_SESSION_COUNT_DEFAULT
+# Abandoned-stream kill, deliberately separate from pause protection:
+# a stream that delivered almost nothing, filled its buffer window and
+# then stopped being read is an orphan left behind by a sequential
+# range player, not a paused movie. Measured 27 Dec 2026: range-0
+# streams delivered 1 MiB and sat queue-full prefetching against the
+# pool while real playback starved. A genuinely paused playback
+# stream (more delivered) keeps the 10-minute protection below.
+_ABANDONED_MAX_DELIVERED_BYTES = 2 * 1024 * 1024
+_ABANDONED_IDLE_SEC = 5.0
+_ABANDONED_MIN_AGE_SEC = 8.0
 _dc_session_pools: Dict[int, asyncio.Queue] = {}
 _dc_pool_token_counts: Dict[int, int] = {}
 _dc_pool_next_idx: Dict[int, int] = {}
@@ -1699,6 +1709,19 @@ async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fet
         print(f"[ChunkFetch] Error fetching chunk {key}: {e}")
         return None
 
+def _stream_is_abandoned(session, now: float, completed_count: int = 0) -> bool:
+    if getattr(session, "_is_reading", False) or getattr(session, "_closed", False):
+        return False
+    if session.bytes_read <= 0 or session.bytes_read > _ABANDONED_MAX_DELIVERED_BYTES:
+        return False
+    if now - session._created_at < _ABANDONED_MIN_AGE_SEC:
+        return False
+    if now - session._last_active < _ABANDONED_IDLE_SEC:
+        return False
+    deque_chunks = (session.chunk_deque_bytes + (1024 * 1024) - 1) // (1024 * 1024)
+    buffered = session.queue.qsize() + completed_count + deque_chunks + (1 if session.current_partial else 0)
+    return buffered >= max(1, session.window_chunks - 1)
+
 class VirtualStreamSession:
     def __init__(self, client: Client, chat_id: int, parts: List[Dict[str, Any]], start_byte: int, end_byte: int, stream_id: str = "", is_probe: bool = False, client_key: str = ""):
         self.stream_id = stream_id or str(uuid.uuid4())
@@ -1960,6 +1983,11 @@ class VirtualStreamSession:
                 # Only check idle timeout if the player is NOT currently inside read_bytes
                 idle_sec = time.time() - self._last_active
                 if not getattr(self, "_is_reading", False):
+                    if _stream_is_abandoned(self, time.time(), len(completed_chunks)):
+                        _log_stream(f"Stream[{self.stream_id[:8]}]: Abandoned stream kill (delivered={self.bytes_read / (1024*1024):.2f}MB, queue={self.queue.qsize()}/{self.window_chunks}, idle={idle_sec:.1f}s). Terminating orphan pipeline.", "W")
+                        self._end_reason = "abandoned_kill"
+                        self._closed = True
+                        break
                     # 10 minutes, not 60s: pausing a movie is normal, and a
                     # paused stream holds only its bounded buffer window.
                     # Killing at 60s forced a truncated resume.
@@ -2256,8 +2284,11 @@ def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, pa
 
     async def _async_create():
         now = time.time()
-        # Clean up any streams that have been idle for > 60s (with buffer) or > 90s (without reads)
-        expired = [sid for sid, s in list(_active_streams.items()) if not getattr(s, "_is_reading", False) and (now - s._last_active > 90.0 or (now - s._last_active > 60.0 and (s.queue.qsize() > 0 or s.bytes_read > 0)))]
+        # Evict abandoned orphans quickly; genuinely paused playback
+        # keeps the same 10-minute protection as the prefetch loop.
+        expired = [sid for sid, s in list(_active_streams.items())
+                   if _stream_is_abandoned(s, now)
+                   or (not getattr(s, "_is_reading", False) and now - s._last_active > 660.0)]
         for sid in expired:
             s = _active_streams.pop(sid, None)
             if s:
