@@ -2485,19 +2485,28 @@ def reset_session_and_cache() -> str:
     """Disconnects Pyrogram clients and purges in-memory chunk caches, streams, and resolved channel maps upon logout."""
     async def _async_reset():
         global _auth_client, _stream_client, _chunk_cache, _file_id_cache, _active_streams, _resolved_channels
-        global _pending_fetches, _pending_file_resolutions
+        global _pending_fetches, _pending_file_resolutions, _dc_auth_keys
 
-        # 1. Cancel active stream tasks
-        for s_id, s_info in list(_active_streams.items()):
+        # 1. Close active streams. Values are VirtualStreamSession objects, not
+        # dicts — the old s_info.get("task") raised AttributeError per stream
+        # (swallowed), so streams were never actually cancelled on logout.
+        for s_id, stream in list(_active_streams.items()):
             try:
-                task = s_info.get("task")
-                if task and not task.done():
-                    task.cancel()
+                stream._end_reason = "logout"
+                stream.close()
             except Exception:
                 pass
         _active_streams.clear()
 
-        # 2. Disconnect stream client
+        # 2. Stop media sessions and cancel pending fetches so the next account
+        # cannot reuse the previous user's authenticated MTProto sessions.
+        try:
+            await _reset_all_media_sessions()
+        except Exception as e:
+            _log_stream(f"Notice resetting media sessions on logout: {e}", "W")
+        _dc_auth_keys.clear()
+
+        # 3. Disconnect stream client
         if _stream_client is not None:
             try:
                 if _stream_client.is_connected:
@@ -2506,7 +2515,7 @@ def reset_session_and_cache() -> str:
                 _log_stream(f"Notice disconnecting stream client on logout: {e}", "W")
             _stream_client = None
 
-        # 3. Disconnect auth client
+        # 4. Disconnect auth client
         if _auth_client is not None:
             try:
                 if _auth_client.is_connected:
@@ -2515,11 +2524,14 @@ def reset_session_and_cache() -> str:
                 _log_stream(f"Notice disconnecting auth client on logout: {e}", "W")
             _auth_client = None
 
-        # 4. Clear LRU RAM cache and metadata mappings
+        # 5. Clear LRU RAM cache and metadata mappings
         _chunk_cache.clear()
         _file_id_cache.clear()
         _resolved_channels.clear()
         _pending_fetches.clear()
+        for _key, _task in list(_pending_file_resolutions.items()):
+            if _task and not _task.done():
+                _task.cancel()
         _pending_file_resolutions.clear()
         _log_stream("All in-memory caches and client sessions reset on logout", "I")
         return "ok"
