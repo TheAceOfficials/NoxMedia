@@ -172,7 +172,9 @@ _pending_file_resolutions: Dict[Tuple[int, int], asyncio.Task] = {}
 _CHUNK_CACHE_MAX_ENTRIES = 6 if IS_32BIT else 48
 _chunk_cache: OrderedDict[Tuple[int, int, int], bytes] = OrderedDict()
 _fetch_dedup_lock = asyncio.Lock()
-_pending_fetches: Dict[Tuple[int, int, int], asyncio.Task] = {}
+# key -> [task, waiter_count]. Waiter-refcounted so one stream closing/seeking
+# cannot cancel a chunk fetch another stream is still waiting on.
+_pending_fetches: Dict[Tuple[int, int, int], list] = {}
 
 # Persistent On-Disk Chunk Cache & Buffer Pipeline Config
 _disk_cache_dir: Optional[str] = None
@@ -1293,8 +1295,9 @@ async def _reset_all_media_sessions():
             print(f"[ResetAllMediaSessions] Notice: {ex}", flush=True)
 
     async with _fetch_dedup_lock:
-        for k, t in list(_pending_fetches.items()):
+        for k, entry in list(_pending_fetches.items()):
             _pending_fetches.pop(k, None)
+            t = entry[0]
             if t and not t.done():
                 t.cancel()
 
@@ -1307,8 +1310,9 @@ def reset_media_sessions():
     """
     async def _cleanup_dangling():
         async with _fetch_dedup_lock:
-            for k, t in list(_pending_fetches.items()):
+            for k, entry in list(_pending_fetches.items()):
                 _pending_fetches.pop(k, None)
+                t = entry[0]
                 if t and not t.done():
                     t.cancel()
     try:
@@ -1538,27 +1542,32 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
             except Exception as e:
                 print(f"[DiskCache] Read error: {e}")
 
-    # L3: Deduplicated Network Fetch
+    # L3: Deduplicated Network Fetch (shared across streams, waiter-refcounted)
     async with _fetch_dedup_lock:
-        task = _pending_fetches.get(key)
-        if task is None:
+        entry = _pending_fetches.get(key)
+        if entry is None or entry[0].done():
             task = asyncio.create_task(_do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key))
-            _pending_fetches[key] = task
+            entry = [task, 0]
+            _pending_fetches[key] = entry
+        entry[1] += 1
+        task = entry[0]
 
     try:
-        return await task
+        # shield: this waiter being cancelled must not cancel the shared fetch
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
-        async with _fetch_dedup_lock:
-            if _pending_fetches.get(key) is task:
-                _pending_fetches.pop(key, None)
-                if not task.done():
-                    task.cancel()
         raise
     except Exception:
         return None
     finally:
         async with _fetch_dedup_lock:
-            if _pending_fetches.get(key) is task and task.done():
+            entry[1] -= 1
+            if entry[1] <= 0:
+                if _pending_fetches.get(key) is entry:
+                    _pending_fetches.pop(key, None)
+                if not task.done():
+                    task.cancel()
+            elif task.done() and _pending_fetches.get(key) is entry:
                 _pending_fetches.pop(key, None)
 
 async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, key: Tuple[int, int, int]) -> Optional[bytes]:
@@ -1848,7 +1857,12 @@ class VirtualStreamSession:
                     try:
                         chunk_data = done_task.result()
                     except asyncio.CancelledError:
-                        break
+                        if self._closed:
+                            break
+                        # A cancelled fetch must not leave a permanent hole at
+                        # next_seq_to_emit: fall through to the retry path below.
+                        _log_stream(f"HOLE: Stream[{self.stream_id[:8]}] task {t_idx} fetch cancelled, retrying", "W")
+                        chunk_data = None
                     except Exception as e:
                         print(f"[VirtualStreamSession] Exception in task {t_idx}: {e}", flush=True)
                         chunk_data = None
@@ -2025,11 +2039,10 @@ class VirtualStreamSession:
             except Exception:
                 pass
 
-            # Instantly cancel all pending background chunk network fetches for this session!
-            for k in list(self.in_flight_keys):
-                t = _pending_fetches.pop(k, None)
-                if t and not t.done():
-                    t.cancel()
+            # Shared chunk fetches are waiter-refcounted: cancelling this stream's
+            # own tasks above drops its waiter refs, and a fetch is only cancelled
+            # when its last waiter goes away. Never pop/cancel _pending_fetches here,
+            # another stream may be waiting on the same chunk.
             self.in_flight_keys.clear()
         except Exception as e:
             print(f"[VirtualStreamSession._do_close_loop_safe] Error: {e}", flush=True)
