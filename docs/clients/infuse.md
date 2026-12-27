@@ -10,7 +10,7 @@ Through NoxMedia's **Emulated Jellyfin Bridge**, both players receive full Direc
 
 | Player | Supported Devices | Recommended Mode |
 | :--- | :--- | :--- |
-| **Firecore Infuse** | Apple TV (tvOS), iPhone & iPad (iOS), Mac (macOS), Apple Vision Pro (visionOS) | Jellyfin Share (Direct Mode in Files) |
+| **Firecore Infuse** | Apple TV (tvOS), iPhone & iPad (iOS), Mac (macOS), Apple Vision Pro (visionOS) | Jellyfin Share (Library Mode ON recommended) |
 | **Vesper** | Mac (macOS), iPhone & iPad (iOS), Apple TV (tvOS) | Jellyfin Server Connection |
 
 ---
@@ -32,17 +32,19 @@ Through NoxMedia's **Emulated Jellyfin Bridge**, both players receive full Direc
    - **Port**: `7788`
    - **Username**: `NoxMedia` *(or any username)*
    - **Password**: *(leave blank)*
-5. Tap **Save**. Infuse will connect to your server immediately.
+   - **Library Mode**: **ON** *(recommended for the better experience)*
+   - **Install InfuseSync Plugin**: **ON** *(supported natively by the NoxMedia bridge)*
+5. Tap **Add**. Infuse will connect, validate the libraries and sync your shelves.
 
-### 3. Direct Mode vs. Library Mode
+### 3. Library Mode (Recommended)
 
 > [!IMPORTANT]
-> **Use Direct Mode (Files Tab) in Infuse.**
-> In Infuse Settings -> **Library**, do not enable full background crawling on the NoxMedia share. Infuse's background crawler attempts to recursively inspect every single item at once, which can trigger network timeouts. Direct Mode (browsing via the **Files** tab) queries metadata on-demand with instant zero-latency responses.
+> **Turn Library Mode ON in Infuse server settings for the better experience.**
+> The NoxMedia Jellyfin bridge fully supports Infuse Library Mode and the InfuseSync checkpoint protocol, so Infuse gets proper library sync, shelves, watched-state sync and fast incremental updates instead of slow recursive crawling. Direct Mode (browsing via the **Files** tab) still works if you prefer it.
 
 ### 4. Custom Shelves & Home Screen Favorites
-1. Open Infuse and navigate to the **Files** tab.
-2. Select the **NoxMedia** share.
+1. Open Infuse and navigate to the **Library** (or the **Files** tab in Direct Mode).
+2. Select the **NoxMedia** server.
 3. You will see default libraries (**Movies**, **TV Shows**, **Anime**) alongside all your custom AI-curated catalogs (e.g., *Murder Mystery Dark*, *Oscar Winners*, *Sci-Fi Universe*).
 4. Long-press or select the **Star** icon on any custom shelf to mark it as a **Favorite**.
 5. Starred shelves appear as dedicated horizontal rows on your Apple TV and iOS Home Screen.

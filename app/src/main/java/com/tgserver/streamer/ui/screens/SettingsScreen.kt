@@ -75,6 +75,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
     var portInput by remember(config.port) { mutableStateOf(config.port.toString()) }
     var cacheMbInput by remember(config.diskCacheMb) { mutableStateOf(config.diskCacheMb.toString()) }
     var bufferMbInput by remember(config.bufferPipelineMb) { mutableStateOf(config.bufferPipelineMb.toString()) }
+    var sessionsInput by remember(config.streamSessionCount) { mutableStateOf(config.streamSessionCount.toString()) }
     var tailscaleIp by remember { mutableStateOf(viewModel.detectTailscaleIp()) }
     var remoteUrlInput by remember(config.remotePublicUrl) { mutableStateOf(config.remotePublicUrl) }
     var selectedQuality by remember(config.preferredQuality) { mutableStateOf(config.preferredQuality) }
@@ -1258,7 +1259,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Text(
-                            text = "Cache MB: -1 for unlimited disk cache, 0 to disable. Buffer MB: In-memory prefetch buffer for smooth video playback. Port: Local streaming port (default 7788).",
+                            text = "Cache MB: -1 for unlimited disk cache, 0 to disable. Buffer MB: In-memory prefetch buffer for smooth video playback. Sessions: Parallel Telegram connections per stream (3-8, default 6). Each connection sustains only ~4 Mbps, so more sessions raise the speed ceiling for high-bitrate files; applies to new streams. Port: Local streaming port (default 7788).",
                             color = Color(0xFFA0A3B0),
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp
@@ -1317,6 +1318,22 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                         )
                     }
+
+                    Box(modifier = Modifier.weight(1f)) {
+                        NothingTextField(
+                            value = sessionsInput,
+                            onValueChange = { input ->
+                                if (input.isEmpty() || input.matches(Regex("""^\d*$"""))) {
+                                    sessionsInput = input
+                                }
+                            },
+                            label = "SESSIONS",
+                            placeholder = "6",
+                            isMonospace = true,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -1332,7 +1349,9 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                             val parsedPort = portInput.toIntOrNull() ?: 7788
                             val parsedCache = cacheMbInput.toIntOrNull() ?: 2048
                             val parsedBuf = bufferMbInput.toIntOrNull() ?: 64
-                            viewModel.updateServerNetwork(parsedPort, parsedCache, parsedBuf, remoteUrlInput, startOnBoot)
+                            val parsedSessions = (sessionsInput.toIntOrNull() ?: 6).coerceIn(3, 8)
+                            sessionsInput = parsedSessions.toString()
+                            viewModel.updateServerNetwork(parsedPort, parsedCache, parsedBuf, remoteUrlInput, startOnBoot, parsedSessions)
                         },
                         modifier = Modifier.weight(1.3f),
                         variant = NothingButtonVariant.Primary,
@@ -1346,6 +1365,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                             portInput = restored.port.toString()
                             cacheMbInput = restored.diskCacheMb.toString()
                             bufferMbInput = restored.bufferPipelineMb.toString()
+                            sessionsInput = restored.streamSessionCount.toString()
                             autoSleepEnabled = restored.autoSleepEnabled
                             autoSleepMinutes = restored.autoSleepTimeoutMinutes
                         },
@@ -2207,7 +2227,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                                     }
                                 }
 
-                                // Recommendation card (Library Mode Off)
+                                // Recommendation card (Library Mode On)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2224,7 +2244,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = "Turn Library Mode OFF in Infuse server settings for instant direct folder navigation and zero sync wait times.",
+                                            text = "Turn Library Mode ON in Infuse server settings for the better experience, with full library sync, shelves and InfuseSync support.",
                                             color = TextSecondary,
                                             fontSize = 10.5.sp,
                                             lineHeight = 15.sp

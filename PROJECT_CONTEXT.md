@@ -236,7 +236,7 @@ Key recent commit timeline (newest first):
   - O(1) in-memory TV show/season/episode index with precomputed media groups and catalog filters for instant loading.
   - Passwordless authentication (`HasPassword = false`, username `NoxMedia`, password blank).
   - Multi-version playback presentation for movies and episodes.
-  - Returns `404` for `/infusesync` (Direct Mode recommended; Library Mode OFF).
+  - Serves the InfuseSync checkpoint protocol natively; Library Mode ON is recommended for the better experience.
   - Full isolation between Stremio routes and Jellyfin routes in `LocalHttpServer.kt`.
 
 ### E. Redesigned Media Server Settings UI (`SettingsScreen.kt`)
@@ -245,7 +245,7 @@ Rebuilt from scratch in commit `f1afb5b`:
 - Master enable/disable toggle.
 - Sleek segmented pill switcher: **`[ Vesper ]`** | **`[ Infuse ]`** with Royal Purple active styling and smooth fade transition.
   - **Vesper tab**: Single Server URL with port (`http://<IP>:<PORT>`) with copy button, Username (`NoxMedia`), Password (`None (Leave Blank)`), and 3-step quick guide.
-  - **Infuse tab**: Split **Address (IP only)** and **Port (in Advanced)** copy fields, purple-bordered notice to change default port `8096` to `7788` in Infuse Advanced settings, Username (`NoxMedia`), Password (`None (Leave Blank)`), and recommendation to keep **Library Mode OFF**.
+  - **Infuse tab**: Split **Address (IP only)** and **Port (in Advanced)** copy fields, purple-bordered notice to change default port `8096` to `7788` in Infuse Advanced settings, Username (`NoxMedia`), Password (`None (Leave Blank)`), and recommendation to turn **Library Mode ON** for the better experience.
 - Removed old concept highlight cards, redundant URLs, and horizontal app chips.
 
 ### F. 24/7 Operation, Standby & Remote Access

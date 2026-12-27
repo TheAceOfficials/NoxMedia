@@ -45,7 +45,7 @@ By interfacing directly with Telegram's content delivery network through an embe
 
 | Player | Supported Hardware | Connection Protocol | Setup Guide |
 | :--- | :--- | :--- | :--- |
-| **Firecore Infuse** | Apple TV 4K, iPhone, iPad, Mac, Vision Pro | Jellyfin Direct Mode (`:7788`) | [Infuse Guide &rarr;](https://theaceofficials.github.io/NoxMedia/clients/infuse) |
+| **Firecore Infuse** | Apple TV 4K, iPhone, iPad, Mac, Vision Pro | Jellyfin Library Mode (`:7788`) | [Infuse Guide &rarr;](https://theaceofficials.github.io/NoxMedia/clients/infuse) |
 | **Vesper** | macOS, iOS, iPadOS, tvOS, visionOS | Jellyfin Server (`:7788`) | [Vesper Guide &rarr;](https://theaceofficials.github.io/NoxMedia/clients/infuse#vesper-setup-guide) |
 | **Nuvio** | Android (Phone/TV), Windows, Linux, macOS, Smart TVs | Stremio Addon Protocol (`:7788/manifest.json`) | [Nuvio Guide &rarr;](https://theaceofficials.github.io/NoxMedia/clients/stremio-nuvio) |
 

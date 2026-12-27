@@ -4,6 +4,17 @@ Follow updates, performance optimizations, and platform releases for NoxMedia.
 
 ---
 
+## [v1.5 - Streaming Pipeline Upgrade & Better Infuse Support](/updates/v1-5)
+*December 27, 2026*
+
+- **Streaming Pipeline Upgrade**: Configurable parallel sessions (default 6), smarter buffering, stable seeking and pause-resume, and higher sustained playback speeds.
+- **Better Infuse Support**: Fresh server connect fixed, Library Mode ON recommended for the better experience, and native InfuseSync support.
+- **Privacy**: Sensitive player headers are redacted in exported logs.
+
+[Read Full Release Notes](/updates/v1-5)
+
+---
+
 ## [v1.4.325 - Infuse & Vesper Custom Shelves & Zero-Latency Caching](/updates/v1-4-325)
 *November 19, 2026* &nbsp;&bull;&nbsp; 
 <span class="badge-item badge-new"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>New</span>

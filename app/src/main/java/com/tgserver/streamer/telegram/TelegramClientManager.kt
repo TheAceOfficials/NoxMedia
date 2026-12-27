@@ -106,7 +106,13 @@ class TelegramClientManager(private val context: Context) {
         @Volatile var activePlaybackMediaKey: String? = null,
         @Volatile var activePlaybackStartByte: Long = 0L,
         @Volatile var activePlaybackStartTime: Long = 0L,
-        @Volatile var activeLavfFullStreamId: String? = null
+        @Volatile var activeLavfFullStreamId: String? = null,
+        // Every live non-probe playback stream for this client. Tracking
+        // only the latest ID lost the previous pipeline on sequential
+        // range requests: Infuse opens a new range every ~24s, the old
+        // stream stayed alive prefetching, and 2-3 orphan pipelines ended
+        // up sharing the 7 pool tokens (measured 27 Dec 2026).
+        val playbackStreamIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     )
     private val clientStreamStates = java.util.concurrent.ConcurrentHashMap<String, ClientStreamState>()
     @Volatile private var lastStreamActiveTime = 0L
@@ -2784,7 +2790,10 @@ class TelegramClientManager(private val context: Context) {
             }?.parsedMediaItem
 
         val effectiveChannelId = media?.channelId ?: channelId
-        val totalSize = media?.sizeBytes ?: 50_000_000L
+        // No fake fallback size: unknown media must surface as 404 upstream,
+        // not stream with a made-up Content-Range.
+        val totalSize = media?.sizeBytes?.takeIf { it > 0L }
+            ?: throw IllegalStateException("Media not found: $mediaId")
         val effectiveEnd = if (endByte < startByte || endByte >= totalSize) totalSize - 1 else endByte
         val contentLength = maxOf(0L, effectiveEnd - startByte + 1)
 
@@ -2811,7 +2820,7 @@ class TelegramClientManager(private val context: Context) {
                 val diskMb = activeCfg.diskCacheMb
                 val bufMb = activeCfg.bufferPipelineMb
                 try {
-                    bridge.callAttr("configure_cache", streamCacheDir, diskMb, bufMb)
+                    bridge.callAttr("configure_cache", streamCacheDir, diskMb, bufMb, activeCfg.streamSessionCount)
                 } catch (ce: Exception) {
                     Log.w(TAG, "configure_cache notice: ${ce.message}")
                 }
@@ -2876,7 +2885,8 @@ class TelegramClientManager(private val context: Context) {
                     partsJson,
                     startByte,
                     effectiveEnd,
-                    isProbeStream
+                    isProbeStream,
+                    clientKey
                 )?.toString() ?: ""
 
                 if (streamId.isBlank()) {
@@ -2891,7 +2901,8 @@ class TelegramClientManager(private val context: Context) {
                         partsJson,
                         startByte,
                         effectiveEnd,
-                        isProbeStream
+                        isProbeStream,
+                        clientKey
                     )?.toString() ?: ""
                 }
                 val pyElapsed = System.currentTimeMillis() - t0
@@ -2900,6 +2911,7 @@ class TelegramClientManager(private val context: Context) {
 
                 if (streamId.isNotBlank()) {
                     if (!isProbeStream) {
+                        state.playbackStreamIds.add(streamId)
                         state.activePlaybackStreamId = streamId
                         state.activePlaybackStartByte = startByte
                         state.activePlaybackStartTime = System.currentTimeMillis()
@@ -2910,6 +2922,7 @@ class TelegramClientManager(private val context: Context) {
                         lastStreamActiveTime = System.currentTimeMillis()
                         val s = clientStreamStates[clientKey]
                         if (s != null) {
+                            s.playbackStreamIds.remove(closedId)
                             if (s.activePlaybackStreamId == closedId) {
                                 s.activePlaybackStreamId = null
                             }
@@ -2969,21 +2982,22 @@ class TelegramClientManager(private val context: Context) {
     ) {
         val state = clientStreamStates.computeIfAbsent(clientKey) { ClientStreamState() }
         val currentMediaKey = "${effectiveChannelId}_${media?.id ?: extractedMsgId ?: messageId}"
+
+        fun closeAllPlayback(target: ClientStreamState, reason: String) {
+            val ids = target.playbackStreamIds.toList() +
+                listOfNotNull(target.activePlaybackStreamId, target.activeLavfFullStreamId)
+            for (prevId in ids.distinct()) {
+                StreamLog.w(TAG, "[$platform][$clientKey] Closing playback stream $prevId ($reason)")
+                try { bridge.callAttr("close_stream", prevId, false) } catch (_: Exception) {}
+            }
+            target.playbackStreamIds.clear()
+            target.activePlaybackStreamId = null
+            target.activeLavfFullStreamId = null
+        }
+
         val isDifferentMedia = state.activePlaybackMediaKey != null && state.activePlaybackMediaKey != currentMediaKey
         if (isDifferentMedia) {
-            state.activePlaybackStreamId?.let { prevId ->
-                StreamLog.w(TAG, "[$platform][$clientKey] New media selected ($currentMediaKey vs ${state.activePlaybackMediaKey}): terminating previous playback stream $prevId")
-                try {
-                    bridge.callAttr("close_stream", prevId, false)
-                } catch (ce: Exception) {
-                    StreamLog.w(TAG, "[$platform][$clientKey] Notice closing stream for previous media: ${ce.message}")
-                }
-            }
-            state.activePlaybackStreamId = null
-            state.activeLavfFullStreamId?.let { prevLavf ->
-                try { bridge.callAttr("close_stream", prevLavf, false) } catch (_: Exception) {}
-            }
-            state.activeLavfFullStreamId = null
+            closeAllPlayback(state, "new media $currentMediaKey vs ${state.activePlaybackMediaKey}")
         }
         state.activePlaybackMediaKey = currentMediaKey
 
@@ -2998,70 +3012,40 @@ class TelegramClientManager(private val context: Context) {
         val isLavfProbe = isLavf && contentLength <= 25_000_000L
         val isProbeStream = isSmallProbe || isCuesProbe || isLavfProbe
 
-        // Cross-client cleanup: If a non-probe stream starts, terminate any abandoned streams from other clients
-        // to prevent an abandoned iPad stream from stealing Telegram DC bandwidth from an Android TV.
-        if (!isProbeStream) {
-            for ((otherKey, otherState) in clientStreamStates) {
-                if (otherKey != clientKey) {
-                    otherState.activePlaybackStreamId?.let { oldId ->
-                        StreamLog.w(TAG, "[$platform][$clientKey] Terminating abandoned playback stream $oldId from other client $otherKey")
-                        try { bridge.callAttr("close_stream", oldId, false) } catch (_: Exception) {}
-                    }
-                    otherState.activePlaybackStreamId = null
-                    otherState.activeLavfFullStreamId?.let { oldLavf ->
-                        StreamLog.w(TAG, "[$platform][$clientKey] Terminating abandoned Lavf stream $oldLavf from other client $otherKey")
-                        try { bridge.callAttr("close_stream", oldLavf, false) } catch (_: Exception) {}
-                    }
-                    otherState.activeLavfFullStreamId = null
-                }
-            }
-        }
-
-        // 4a. Metadata / Cues Probes (<= 25MB):
+        // Probes run concurrently and never supersede playback.
         if (isProbeStream) {
             StreamLog.i(TAG, "[$platform][$clientKey] Metadata/Cues probe (UA: '$userAgent'): range=$startByte-$effectiveEnd/$totalSize (len=$contentLength) - running concurrently")
             return
         }
 
-        // 4b. Playback & Seek Streams (Instant Cancellation on Superseded Streams):
-        val prevStreamId = state.activePlaybackStreamId
+        // Cross-client cleanup (existing behaviour, unchanged): a new
+        // non-probe stream terminates other clients' playback streams.
+        for ((otherKey, otherState) in clientStreamStates) {
+            if (otherKey != clientKey &&
+                (otherState.playbackStreamIds.isNotEmpty() || otherState.activePlaybackStreamId != null)) {
+                closeAllPlayback(otherState, "abandoned stream from other client $otherKey")
+            }
+        }
+
+        // Single playback pipeline per client. Infuse/AVPlayer issue a new
+        // sequential range request every ~24s; the previous stream was
+        // deliberately kept alive and its ID overwritten, so 2-3 orphan
+        // pipelines shared the pool tokens, duplicated chunk fetches and
+        // starved the real playback stream (measured 27 Dec 2026: 13
+        // streams in one test, 40 duplicate chunk completions). A new
+        // non-probe request supersedes every earlier playback stream from
+        // this client — sequential, seek and reconnect alike. Shared
+        // chunk fetches are waiter-refcounted in Python, so closing the
+        // old pipeline cannot cancel a chunk the new one is waiting on.
         val prevStart = state.activePlaybackStartByte
-        val prevStartTime = state.activePlaybackStartTime
-        val now = System.currentTimeMillis()
-
-        if (prevStreamId != null) {
-            val sameOffset = prevStart == startByte
-            val withinGrace = (now - prevStartTime) < 6_000L
-
-            if (sameOffset && withinGrace) {
-                StreamLog.i(TAG, "[$platform][$clientKey] Player reconnect within grace window (offset=$startByte, age=${now - prevStartTime}ms): keeping stream $prevStreamId alive")
-                return
-            }
-
-            // Differentiate normal sequential range buffering from a true user seek:
-            // Infuse, AVPlayer, and Safari download in sequential HTTP 206 chunks (e.g. 0-10MB, 10-20MB, etc.).
-            // If the player is reading forward sequentially within 50MB, do NOT kill the previous stream!
-            val isSequentialForward = prevStart != null && startByte >= prevStart && (startByte - prevStart) <= 50_000_000L
-            if (isSequentialForward) {
-                StreamLog.i(TAG, "[$platform][$clientKey] Sequential forward stream read ($prevStart -> $startByte, delta=${startByte - (prevStart ?: 0L)} bytes): keeping stream $prevStreamId alive")
-            } else {
-                val isUserSeek = !sameOffset
-                StreamLog.w(TAG, "[$platform][$clientKey] Active stream superseded by seek ($prevStart -> $startByte, age=${now - prevStartTime}ms): instantly terminating previous stream $prevStreamId (isSeek=$isUserSeek)")
-                try {
-                    bridge.callAttr("close_stream", prevStreamId, false)
-                    StreamLog.i(TAG, "[$platform][$clientKey] Previous stream $prevStreamId terminated successfully (isSeek=$isUserSeek)")
-                } catch (ce: Exception) {
-                    StreamLog.w(TAG, "[$platform][$clientKey] Notice closing superseded stream $prevStreamId: ${ce.message}")
-                }
-                state.activePlaybackStreamId = null
-
-                // Also terminate any active Lavf demux stream on seek / supersession!
-                state.activeLavfFullStreamId?.let { prevLavf ->
-                    StreamLog.w(TAG, "[$platform][$clientKey] Playback supersession: terminating background Lavf stream $prevLavf")
-                    try { bridge.callAttr("close_stream", prevLavf, false) } catch (_: Exception) {}
-                }
-                state.activeLavfFullStreamId = null
-            }
+        val prevAgeMs = System.currentTimeMillis() - state.activePlaybackStartTime
+        val kind = when {
+            prevStart == startByte -> "reconnect"
+            startByte > prevStart && (startByte - prevStart) <= 50_000_000L -> "sequential range"
+            else -> "seek"
+        }
+        if (state.playbackStreamIds.isNotEmpty() || state.activePlaybackStreamId != null) {
+            closeAllPlayback(state, "superseded by $kind request $prevStart -> $startByte, age=${prevAgeMs}ms")
         }
     }
 
@@ -3091,18 +3075,18 @@ class TelegramClientManager(private val context: Context) {
         }
     }
 
-    fun updateStreamCacheConfig(diskCacheMb: Int, bufferPipelineMb: Int) {
+    fun updateStreamCacheConfig(diskCacheMb: Int, bufferPipelineMb: Int, streamSessionCount: Int = 6) {
         try {
             val bridge = getPyBridge() ?: return
             val cacheFolder = File(context.cacheDir, "stream_cache").apply { mkdirs() }.absolutePath
-            bridge.callAttr("configure_cache", cacheFolder, diskCacheMb, bufferPipelineMb)
+            bridge.callAttr("configure_cache", cacheFolder, diskCacheMb, bufferPipelineMb, streamSessionCount.coerceIn(3, 8))
             try {
                 val logFile = StreamLog.getLogFilePath()
                 if (logFile.isNotBlank()) {
                     bridge.callAttr("configure_stream_logger", logFile)
                 }
             } catch (_: Exception) {}
-            Log.d(TAG, "Stream cache configured: dir=$cacheFolder, diskCacheMb=$diskCacheMb, bufferMb=$bufferPipelineMb")
+            Log.d(TAG, "Stream cache configured: dir=$cacheFolder, diskCacheMb=$diskCacheMb, bufferMb=$bufferPipelineMb, sessions=${streamSessionCount.coerceIn(3, 8)}")
         } catch (e: Exception) {
             Log.e(TAG, "Error updating stream cache config: ${e.message}", e)
         }
@@ -3223,6 +3207,7 @@ class TelegramClientManager(private val context: Context) {
                 appendLine("Server Port     : $port")
                 appendLine("Disk Cache MB   : $diskCacheMb")
                 appendLine("Buffer Pipe MB  : $bufferMb")
+                appendLine("Stream Sessions : ${prefs.getInt("stream_session_count", 6).coerceIn(3, 8)}")
                 appendLine("Total Entries   : ${logs.size}")
                 appendLine("==================================================")
                 appendLine()

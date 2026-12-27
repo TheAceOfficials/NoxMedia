@@ -79,6 +79,7 @@ class StreamerForegroundService : Service() {
             bufferChunkSizeKb = prefs.getInt("buffer_chunk_kb", 512),
             diskCacheMb = prefs.getInt("disk_cache_mb", 500),
             bufferPipelineMb = bufMb,
+            streamSessionCount = prefs.getInt("stream_session_count", 6).coerceIn(3, 8),
             customPosterUrl = prefs.getString("custom_poster_url", "") ?: "",
             customPosterApiKey = prefs.getString("custom_poster_api_key", "") ?: "",
             tmdbApiKey = prefs.getString("tmdb_api_key", "") ?: "",

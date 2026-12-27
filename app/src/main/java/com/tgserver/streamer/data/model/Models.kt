@@ -459,6 +459,9 @@ data class ServerConfig(
     var bufferChunkSizeKb: Int = 512,
     var diskCacheMb: Int = 2048,
     var bufferPipelineMb: Int = 64,
+    // Parallel MTProto sessions per DC (3-8). Each session sustains only
+    // ~0.5 MiB/s, so 3 capped throughput near 12 Mbps; default 6.
+    var streamSessionCount: Int = 6,
     var cacheDir: String = "",
     var tmdbApiKey: String = "",
     var tvdbApiKey: String = "",
