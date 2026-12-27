@@ -1418,7 +1418,7 @@ async def _do_resolve_file_id(client: Client, chat_id: int, msg_id: int, key: Tu
         print(f"Error decoding file_id for {chat_id}:{msg_id}: {e}", flush=True)
         return None
 
-async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_obj: FileId, offset: int, limit: int) -> Optional[bytes]:
+async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_obj: FileId, offset: int, limit: int, expected_len: Optional[int] = None) -> Optional[bytes]:
     location = _get_location_from_file_id(file_id_obj)
     dc_id = file_id_obj.dc_id
 
@@ -1479,7 +1479,18 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
                 else:
                     chunk_bytes = getattr(r, "bytes", None)
 
+                if chunk_bytes is not None and expected_len is not None and len(chunk_bytes) < expected_len:
+                    # Short/truncated chunk: never treat as success (it would be
+                    # cached and poison every replay). Retry within fetch tries.
+                    # Legit last-chunk short returns are safe: expected_len already
+                    # accounts for the remaining part size.
+                    _log_stream(f"SHORT CHUNK: Chunk[off={offset // (1024*1024)}MB] got {len(chunk_bytes)}/{expected_len} bytes from DC{dc_id} s{session_idx} (try {tries + 1}/3), retrying", "W")
+                    tries += 1
+                    await asyncio.sleep(0.2)
+                    continue
                 if chunk_bytes is not None:
+                    if expected_len is not None and len(chunk_bytes) > expected_len:
+                        chunk_bytes = chunk_bytes[:expected_len]
                     speed_mb = (len(chunk_bytes) / (1024 * 1024)) / max(0.001, (elapsed_ms / 1000.0))
                     _log_stream(f"Chunk[off={offset // (1024*1024)}MB]: fetched {len(chunk_bytes)//1024}KB in {elapsed_ms}ms from DC{dc_id} s{session_idx} ({speed_mb:.1f} MB/s) cache=net len={len(chunk_bytes)}/{limit} tries={tries + 1} pool_wait={pool_wait_ms}ms", "I")
                     return chunk_bytes
@@ -1519,13 +1530,17 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
     finally:
         pool.put_nowait(session_idx)
 
-async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int) -> Optional[bytes]:
+async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, expected_len: Optional[int] = None) -> Optional[bytes]:
     key = (chat_id, msg_id, fetch_off)
     # L1: Memory Cache
     cached = _cache_get(key)
     if cached is not None:
-        _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=ram len={len(cached)}/{limit} msg={msg_id}", "I")
-        return cached
+        if expected_len is not None and len(cached) < expected_len:
+            _log_stream(f"SHORT CHUNK: evicting poisoned RAM cache entry off={fetch_off} len={len(cached)}/{expected_len} msg={msg_id}", "W")
+            _chunk_cache.pop(key, None)
+        else:
+            _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=ram len={len(cached)}/{limit} msg={msg_id}", "I")
+            return cached[:expected_len] if expected_len is not None and len(cached) > expected_len else cached
 
     # L2: Fast Local Disk Cache (0ms replay/seeking)
     if _disk_cache_dir and _disk_cache_max_mb != 0:
@@ -1536,9 +1551,18 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
                 with open(chunk_file, "rb") as f:
                     disk_bytes = f.read()
                 if disk_bytes:
-                    _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=disk len={len(disk_bytes)}/{limit} msg={msg_id}", "I")
-                    _cache_put(key, disk_bytes)
-                    return disk_bytes
+                    if expected_len is not None and len(disk_bytes) < expected_len:
+                        _log_stream(f"SHORT CHUNK: deleting poisoned disk cache entry off={fetch_off} len={len(disk_bytes)}/{expected_len} msg={msg_id}", "W")
+                        try:
+                            os.remove(chunk_file)
+                        except Exception:
+                            pass
+                    else:
+                        if expected_len is not None and len(disk_bytes) > expected_len:
+                            disk_bytes = disk_bytes[:expected_len]
+                        _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=disk len={len(disk_bytes)}/{limit} msg={msg_id}", "I")
+                        _cache_put(key, disk_bytes)
+                        return disk_bytes
             except Exception as e:
                 print(f"[DiskCache] Read error: {e}")
 
@@ -1546,7 +1570,7 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
     async with _fetch_dedup_lock:
         entry = _pending_fetches.get(key)
         if entry is None or entry[0].done():
-            task = asyncio.create_task(_do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key))
+            task = asyncio.create_task(_do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key, expected_len))
             entry = [task, 0]
             _pending_fetches[key] = entry
         entry[1] += 1
@@ -1570,12 +1594,16 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
             elif task.done() and _pending_fetches.get(key) is entry:
                 _pending_fetches.pop(key, None)
 
-async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, key: Tuple[int, int, int]) -> Optional[bytes]:
+async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, key: Tuple[int, int, int], expected_len: Optional[int] = None) -> Optional[bytes]:
     try:
         file_id_obj = await _resolve_file_id(client, chat_id, msg_id)
         if not file_id_obj:
             return None
-        chunk = await _fetch_chunk_bytes(client, chat_id, msg_id, file_id_obj, fetch_off, limit)
+        chunk = await _fetch_chunk_bytes(client, chat_id, msg_id, file_id_obj, fetch_off, limit, expected_len)
+        if chunk and expected_len is not None and len(chunk) < expected_len:
+            return None
+        if chunk and expected_len is not None and len(chunk) > expected_len:
+            chunk = chunk[:expected_len]
         if chunk:
             _cache_put(key, chunk)
             if _disk_cache_dir and _disk_cache_max_mb != 0:
@@ -1689,7 +1717,10 @@ class VirtualStreamSession:
                     "fetch_off": fetch_off,
                     "limit": CHUNK_SIZE,
                     "s_start": s_start,
-                    "s_end": s_end
+                    "s_end": s_end,
+                    # Full expected chunk length (last chunk of a part is legitimately
+                    # short); used to reject truncated chunks before they are cached.
+                    "expected_len": min(CHUNK_SIZE, part_size - fetch_off)
                 })
 
             pos = cum_end + 1
@@ -1711,7 +1742,7 @@ class VirtualStreamSession:
         key = (self.chat_id, msg_id, fetch_off)
         self.in_flight_keys.add(key)
         try:
-            raw_chunk = await _get_or_fetch_chunk(self.client, self.chat_id, msg_id, fetch_off, limit)
+            raw_chunk = await _get_or_fetch_chunk(self.client, self.chat_id, msg_id, fetch_off, limit, t_info.get("expected_len"))
             if raw_chunk is None:
                 return None
 
