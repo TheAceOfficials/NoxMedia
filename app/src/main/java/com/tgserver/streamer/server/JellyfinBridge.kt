@@ -64,6 +64,10 @@ class JellyfinBridge(
     // still present an older token keep working.
     val accessToken = "a94a8fe5ccb19ba61c4c0873d391e987"
 
+    // InfuseSync plugin GUID (022a3003-993f-45f1-8565-87d12af2e12a) in the
+    // 32-hex "N" format Jellyfin uses on the wire.
+    val INFUSESYNC_PLUGIN_ID = "022a3003993f45f1856587d12af2e12a"
+
     // Fixed canonical 32-hex GUIDs for root virtual libraries
     val libMoviesHex = "10000000000000000000000000000001"
     val libSeriesHex = "20000000000000000000000000000002"
@@ -628,6 +632,17 @@ class JellyfinBridge(
                 u.startsWith("/collections") ||
                 u.startsWith("/years") ||
                 u.startsWith("/devices") ||
+                u.startsWith("/packages") ||
+                u.startsWith("/repositories") ||
+                u.startsWith("/auth") ||
+                u.startsWith("/useritems") ||
+                u.startsWith("/userplayeditems") ||
+                u.startsWith("/userfavoriteitems") ||
+                u.startsWith("/mediasegments") ||
+                u.startsWith("/hints") ||
+                u.startsWith("/suggestions") ||
+                u.startsWith("/channels") ||
+                u.startsWith("/trailers") ||
                 u.startsWith("/syncplay")
     }
 
@@ -929,8 +944,89 @@ class JellyfinBridge(
                         jsonResponse(mapOf("Authenticated" to false))
                     }
                 }
-                lowerUri.startsWith("/plugins") -> {
-                    jsonResponse(emptyList<Any>())
+                lowerUri == "/plugins" -> {
+                    // Report InfuseSync as installed and active. The bridge
+                    // serves its checkpoint protocol natively (see the
+                    // /InfuseSync handlers), so Library Mode clients sync
+                    // incrementally instead of trying to install a plugin
+                    // package this server cannot load.
+                    jsonResponse(
+                        listOf(
+                            mapOf(
+                                "Name" to "InfuseSync",
+                                "Version" to "1.5.3.0",
+                                "Description" to "Track media changes while Infuse clients are offline to decrease sync times",
+                                "Id" to INFUSESYNC_PLUGIN_ID,
+                                "CanUninstall" to false,
+                                "HasImage" to false,
+                                "Status" to "Active"
+                            )
+                        )
+                    )
+                }
+                lowerUri.startsWith("/plugins/") -> {
+                    // Plugin configuration / enable / disable: accept in-shape.
+                    if (lowerUri.endsWith("/configuration") && method == Method.GET) {
+                        jsonResponse(emptyMap<String, Any>())
+                    } else {
+                        noContentResponse()
+                    }
+                }
+                lowerUri == "/packages" -> {
+                    // PackageInfo is the one Jellyfin schema with lowercase keys.
+                    jsonResponse(
+                        listOf(
+                            mapOf(
+                                "name" to "InfuseSync",
+                                "description" to "Track media changes while Infuse clients are offline to decrease sync times",
+                                "overview" to "InfuseSync tracks media changes to decrease sync times with Infuse clients.",
+                                "owner" to "Firecore",
+                                "category" to "General",
+                                "guid" to INFUSESYNC_PLUGIN_ID,
+                                "versions" to listOf(
+                                    mapOf(
+                                        "version" to "1.5.3.0",
+                                        "targetAbi" to "12.0.0.0",
+                                        "repositoryName" to "Firecore",
+                                        "repositoryUrl" to "https://files.firecore.com/jellyfin/manifest.json",
+                                        "VersionNumber" to "1.5.3.0"
+                                    )
+                                )
+                            )
+                        )
+                    )
+                }
+                lowerUri.startsWith("/packages/") -> {
+                    // Install/uninstall requests: the plugin surface is served
+                    // natively, so acknowledge like a real server (204).
+                    noContentResponse()
+                }
+                lowerUri == "/repositories" -> {
+                    if (method == Method.POST) {
+                        noContentResponse()
+                    } else {
+                        jsonResponse(
+                            listOf(
+                                mapOf(
+                                    "Name" to "Jellyfin Stable",
+                                    "Url" to "https://repo.jellyfin.org/files/plugin/manifest.json",
+                                    "Enabled" to true
+                                ),
+                                mapOf(
+                                    "Name" to "Firecore",
+                                    "Url" to "https://files.firecore.com/jellyfin/manifest.json",
+                                    "Enabled" to true
+                                )
+                            )
+                        )
+                    }
+                }
+                lowerUri == "/system/restart" || lowerUri == "/system/shutdown" -> {
+                    // Plugin installers ask the server to restart to load the
+                    // plugin. The bridge needs no restart; acknowledge only,
+                    // never actually stop the server mid-connect.
+                    StreamLog.i(TAG, "Ignoring $lowerUri (bridge serves plugin surface natively)")
+                    noContentResponse()
                 }
                 lowerUri.startsWith("/devices") -> {
                     jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
