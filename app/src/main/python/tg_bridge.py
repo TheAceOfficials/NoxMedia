@@ -1606,7 +1606,7 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
     finally:
         _pool_release(dc_id, pool, session_idx)
 
-async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, expected_len: Optional[int] = None) -> Optional[bytes]:
+async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, expected_len: Optional[int] = None, force_network: bool = False) -> Optional[bytes]:
     key = (chat_id, msg_id, fetch_off)
     # L1: Memory Cache
     cached = _cache_get(key)
@@ -1641,6 +1641,14 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
                         return disk_bytes
             except Exception as e:
                 print(f"[DiskCache] Read error: {e}")
+
+    if force_network:
+        # Hedged duplicate fetch: bypass dedup so this runs as a second,
+        # independent network fetch racing the original. Cache checks above
+        # still apply, and length validation/cache-put inside
+        # _do_fetch_chunk_network are identical, so the loser cannot poison
+        # the cache and the winner is stored exactly once per key value.
+        return await _do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key, expected_len)
 
     # L3: Deduplicated Network Fetch (shared across streams, waiter-refcounted)
     async with _fetch_dedup_lock:
@@ -1810,7 +1818,7 @@ class VirtualStreamSession:
         if not self._closed and self.prefetch_task is None:
             self.prefetch_task = asyncio.create_task(self._prefetch_loop())
 
-    async def _fetch_task_slice(self, t_info: Dict[str, Any]) -> Optional[bytes]:
+    async def _fetch_task_slice(self, t_info: Dict[str, Any], force_network: bool = False) -> Optional[bytes]:
         msg_id = t_info["msg_id"]
         fetch_off = t_info["fetch_off"]
         limit = t_info["limit"]
@@ -1819,7 +1827,7 @@ class VirtualStreamSession:
         key = (self.chat_id, msg_id, fetch_off)
         self.in_flight_keys.add(key)
         try:
-            raw_chunk = await _get_or_fetch_chunk(self.client, self.chat_id, msg_id, fetch_off, limit, t_info.get("expected_len"))
+            raw_chunk = await _get_or_fetch_chunk(self.client, self.chat_id, msg_id, fetch_off, limit, t_info.get("expected_len"), force_network=force_network)
             if raw_chunk is None:
                 return None
 
@@ -1910,13 +1918,20 @@ class VirtualStreamSession:
             MAX_IN_FLIGHT = _stream_session_count
             next_task_idx = next_seq_to_emit
             completed_chunks: Dict[int, bytes] = {}
-            active_tasks_map: Dict[asyncio.Task, int] = {}
+            # task -> {idx, started, hedge}. A hedged head chunk has two
+            # entries with the same idx racing; first success wins.
+            active_tasks_map: Dict[asyncio.Task, Dict[str, Any]] = {}
             task_retries: Dict[int, int] = {}
+            hedged_task_idxs: Set[int] = set()
+            HEDGE_AFTER_SEC = 2.75
+
+            def _track(task: asyncio.Task, idx: int, hedge: bool = False):
+                self.active_tasks.add(task)
+                active_tasks_map[task] = {"idx": idx, "started": time.time(), "hedge": hedge}
 
             # If t1_task is still in flight from cushion attempt, attach it
             if 't1_task' in locals() and not t1_task.done() and next_seq_to_emit == 1:
-                self.active_tasks.add(t1_task)
-                active_tasks_map[t1_task] = 1
+                _track(t1_task, 1)
                 next_task_idx = 2
 
             while (next_seq_to_emit < total_tasks) and not self._closed:
@@ -1950,8 +1965,7 @@ class VirtualStreamSession:
                     t_info = self.tasks[t_idx]
                     next_task_idx += 1
                     task = asyncio.create_task(self._fetch_task_slice(t_info))
-                    self.active_tasks.add(task)
-                    active_tasks_map[task] = t_idx
+                    _track(task, t_idx)
 
                 if not active_tasks_map:
                     if next_seq_to_emit < total_tasks:
@@ -1960,13 +1974,38 @@ class VirtualStreamSession:
                         continue
                     break
 
-                # 2. Wait for ANY task to complete (Sliding Window out-of-order)
-                done, _ = await asyncio.wait(active_tasks_map.keys(), return_when=asyncio.FIRST_COMPLETED)
+                # 2. Wait for ANY task to complete (Sliding Window out-of-order).
+                # Short timeout so the head-of-line hedge check below runs
+                # even when nothing completes.
+                done, _ = await asyncio.wait(active_tasks_map.keys(), timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+
+                # Hedged head chunk: if the chunk blocking emit has been in
+                # flight >2.75s while the player has nothing buffered, race
+                # a duplicate fetch on another session (pool has a dedicated
+                # extra token for this). Only the head chunk, once per chunk:
+                # hedging everything would waste bandwidth in a deficit.
+                if (not self._closed
+                        and next_seq_to_emit not in completed_chunks
+                        and next_seq_to_emit not in hedged_task_idxs
+                        and self.queue.qsize() == 0
+                        and self.chunk_deque_bytes == 0):
+                    head_entries = [info for info in active_tasks_map.values() if info["idx"] == next_seq_to_emit]
+                    if len(head_entries) == 1:
+                        head_age = time.time() - head_entries[0]["started"]
+                        if head_age > HEDGE_AFTER_SEC:
+                            hedged_task_idxs.add(next_seq_to_emit)
+                            hedge_task = asyncio.create_task(
+                                self._fetch_task_slice(self.tasks[next_seq_to_emit], force_network=True))
+                            _track(hedge_task, next_seq_to_emit, hedge=True)
+                            _log_stream(f"HEDGE: Stream[{self.stream_id[:8]}] task {next_seq_to_emit} stuck {head_age:.1f}s at head, duplicate fetch started", "W")
+
                 for done_task in done:
-                    t_idx = active_tasks_map.pop(done_task, None)
+                    done_info = active_tasks_map.pop(done_task, None)
                     self.active_tasks.discard(done_task)
-                    if t_idx is None:
+                    if done_info is None:
                         continue
+                    t_idx = done_info["idx"]
+                    was_hedge = done_info["hedge"]
 
                     try:
                         chunk_data = done_task.result()
@@ -1981,10 +2020,26 @@ class VirtualStreamSession:
                         print(f"[VirtualStreamSession] Exception in task {t_idx}: {e}", flush=True)
                         chunk_data = None
 
+                    # Sibling = the other racer for the same chunk (hedge pair)
+                    siblings = [t for t, info in active_tasks_map.items() if info["idx"] == t_idx]
                     if chunk_data is not None:
-                        completed_chunks[t_idx] = chunk_data
-                        if len(chunk_data) > 0 and ((t_idx + 1) % 10 == 0 or (t_idx + 1) == total_tasks):
-                            _log_stream(f"Stream[{self.stream_id[:8]}]: Prefetched task {t_idx+1}/{total_tasks} (queue={self.queue.qsize()}, buffered={len(completed_chunks)})")
+                        if t_idx not in completed_chunks:
+                            completed_chunks[t_idx] = chunk_data
+                            if siblings or was_hedge:
+                                _log_stream(f"HEDGE: Stream[{self.stream_id[:8]}] task {t_idx} {'hedge won' if was_hedge else 'original won, hedge cancelled'} after {time.time() - done_info['started']:.1f}s", "W")
+                            if len(chunk_data) > 0 and ((t_idx + 1) % 10 == 0 or (t_idx + 1) == total_tasks):
+                                _log_stream(f"Stream[{self.stream_id[:8]}]: Prefetched task {t_idx+1}/{total_tasks} (queue={self.queue.qsize()}, buffered={len(completed_chunks)})")
+                        # Loser(s) must not double-emit or keep burning a
+                        # session: cancel them; waiter-refcounting keeps any
+                        # shared fetch alive for other streams.
+                        for sib in siblings:
+                            active_tasks_map.pop(sib, None)
+                            self.active_tasks.discard(sib)
+                            sib.cancel()
+                    elif siblings:
+                        # One racer failed but the other is still in flight:
+                        # wait for it instead of consuming a retry.
+                        _log_stream(f"HEDGE: Stream[{self.stream_id[:8]}] task {t_idx} {'hedge' if was_hedge else 'original'} failed, waiting for sibling", "W")
                     else:
                         # Resilient Retry
                         curr_retries = task_retries.get(t_idx, 0) + 1
@@ -1992,8 +2047,7 @@ class VirtualStreamSession:
                         if curr_retries <= 3 and not self._closed:
                             print(f"[VirtualStreamSession] Task {t_idx} returned None, retry {curr_retries}/3...", flush=True)
                             retry_task = asyncio.create_task(self._fetch_task_slice(self.tasks[t_idx]))
-                            self.active_tasks.add(retry_task)
-                            active_tasks_map[retry_task] = t_idx
+                            _track(retry_task, t_idx)
                         else:
                             print(f"[VirtualStreamSession] Task {t_idx} exhausted retries, stopping stream", flush=True)
                             self._end_reason = "backend_eof"
