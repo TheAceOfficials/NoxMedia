@@ -1727,14 +1727,28 @@ class VirtualStreamSession:
         self.chunk_deque_bytes: int = 0
         self.current_partial: Optional[bytes] = None
         self.current_partial_offset: int = 0
-        # Pipeline buffer: Probes capped at 2MB; 32-bit devices capped to 4-6MB to eliminate Large Object Space (LOS) GC pauses;
-        # 64-bit devices strictly maintain Build 254 baseline (min 48MB, up to 128MB).
+        # Pipeline window (in 1 MiB chunks): probes capped at 2; 32-bit
+        # baseline 4-6 and 64-bit baseline 48-128 as before. But the
+        # window must also leave room for every configured worker to run:
+        # flow control counts queue + completed + deque + active tasks
+        # against it, so the old 6-chunk 32-bit cap starved 6 workers
+        # down to ~4 concurrent fetches (measured 27 Dec 2026). The
+        # window therefore grows to sessions + 6 chunks, capped by the
+        # user's Buffer Pipe setting; the pre-existing baseline is never
+        # reduced. Still fully byte-bounded: 6 sessions -> 12 MiB,
+        # 8 sessions -> 14 MiB maximum on 32-bit.
+        # Snapshot the session count with the window so a settings
+        # change never reshapes a running pipeline mid-flight.
+        self.session_count = _stream_session_count
         if self.is_probe:
             q_size = 2
         elif IS_32BIT:
-            q_size = max(4, min(6, _buffer_pipeline_mb))
+            baseline = max(4, min(6, _buffer_pipeline_mb))
+            q_size = max(baseline, min(_buffer_pipeline_mb, self.session_count + 6))
         else:
-            q_size = max(24, min(128, max(48, _buffer_pipeline_mb)))
+            baseline = max(24, min(128, max(48, _buffer_pipeline_mb)))
+            q_size = max(baseline, min(_buffer_pipeline_mb, self.session_count + 6))
+        self.window_chunks = q_size
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=q_size)
         self._closed = False
         self._eof = False
@@ -1750,7 +1764,7 @@ class VirtualStreamSession:
         self.prefetch_task: Optional[asyncio.Task] = None
         self.active_tasks: Set[asyncio.Task] = set()
         self.in_flight_keys: Set[Tuple[int, int, int]] = set()
-        _log_stream(f"Stream[{self.stream_id[:8]}]: Init chat={chat_id}, parts_count={len(self.parts)}, range={start_byte}-{end_byte} ({(self.total_to_read)/(1024*1024):.2f}MB), total_tasks={len(self.tasks)}, buffer_mb={q_size if self.is_probe else _buffer_pipeline_mb}, is_probe={self.is_probe}")
+        _log_stream(f"Stream[{self.stream_id[:8]}]: Init chat={chat_id}, parts_count={len(self.parts)}, range={start_byte}-{end_byte} ({(self.total_to_read)/(1024*1024):.2f}MB), total_tasks={len(self.tasks)}, buffer_mb={q_size if self.is_probe else _buffer_pipeline_mb}, sessions={self.session_count}, window_chunks={self.window_chunks}, is_32bit={IS_32BIT}, is_probe={self.is_probe}")
         if self.tasks:
             _log_stream(f"Stream[{self.stream_id[:8]}]: Task[0] msg_id={self.tasks[0]['msg_id']}, off={self.tasks[0]['fetch_off']}, slice={self.tasks[0]['s_start']}-{self.tasks[0]['s_end']}")
 
@@ -1912,10 +1926,11 @@ class VirtualStreamSession:
                 except (asyncio.TimeoutError, Exception):
                     pass
 
-            # Worker concurrency = configured session count (default 6).
-            # Snapshot at stream start: a settings change applies to new
-            # streams, never reshapes a running pipeline mid-flight.
-            MAX_IN_FLIGHT = _stream_session_count
+            # Worker concurrency = configured session count (default 6),
+            # snapshotted with the pipeline window at stream creation:
+            # a settings change applies to new streams, never reshapes
+            # a running pipeline mid-flight.
+            MAX_IN_FLIGHT = self.session_count
             next_task_idx = next_seq_to_emit
             completed_chunks: Dict[int, bytes] = {}
             # task -> {idx, started, hedge}. A hedged head chunk has two
@@ -1962,7 +1977,7 @@ class VirtualStreamSession:
                     # previously uncounted, so buffered RAM could grow unbounded.
                     deque_chunks = (self.chunk_deque_bytes + (1024 * 1024) - 1) // (1024 * 1024)
                     buffered_chunks = self.queue.qsize() + len(completed_chunks) + deque_chunks + len(active_tasks_map) + (1 if self.current_partial else 0)
-                    if buffered_chunks >= self.queue.maxsize:
+                    if buffered_chunks >= self.window_chunks:
                         break
                     t_idx = next_task_idx
                     t_info = self.tasks[t_idx]
