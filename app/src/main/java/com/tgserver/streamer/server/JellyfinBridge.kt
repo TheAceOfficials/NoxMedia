@@ -664,9 +664,16 @@ class JellyfinBridge(
         val config = configProvider()
         val isInfuse = isInfuseClient(headers)
 
-        StreamLog.i(TAG, "[$method] $cleanUri params=$params (from ${session.remoteIpAddress ?: "unknown"}) [isInfuse=$isInfuse]")
+        // Never log credential-bearing query values (api_key/token/password).
+        val safeParams = params.mapValues { (key, value) ->
+            val k = key.lowercase()
+            if (k.contains("key") || k.contains("token") || k.contains("password") || k == "pw") {
+                "<redacted>"
+            } else value
+        }
+        StreamLog.i(TAG, "[$method] $cleanUri params=$safeParams (from ${session.remoteIpAddress ?: "unknown"}) [isInfuse=$isInfuse]")
 
-        return try {
+        val response = try {
             when {
                 // Root landing / server handshake / sign-in picker
                 lowerUri == "/" || lowerUri == "" || lowerUri == "/login" || lowerUri.matches(rootHexPathRegex) -> {
@@ -969,6 +976,10 @@ class JellyfinBridge(
             StreamLog.e(TAG, "Error handling Jellyfin request: ${e.message}", e)
             jsonResponse(mapOf("error" to (e.message ?: "Internal Server Error")), Response.Status.INTERNAL_ERROR)
         }
+        // One-line outcome so a failed client connect shows exactly which
+        // endpoint was hit last and what the bridge answered.
+        StreamLog.i(TAG, "[$method] $cleanUri -> ${response.status.requestStatus}")
+        return response
     }
 
     // --- Endpoint Handlers ---
