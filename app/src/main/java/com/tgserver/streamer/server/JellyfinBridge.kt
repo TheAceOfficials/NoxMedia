@@ -1058,7 +1058,7 @@ class JellyfinBridge(
                     NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "text/plain", "")
                 }
                 lowerUri.startsWith("/infusesync") -> {
-                    NanoHTTPD.newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
+                    handleInfuseSync(cleanUri, lowerUri, method, params, localIp, config.port, isInfuse)
                 }
                 lowerUri.startsWith("/environment") -> {
                     jsonResponse(mapOf("Path" to "/media"))
@@ -2616,6 +2616,138 @@ class JellyfinBridge(
         resp.addHeader("Location", targetUrl)
         resp.addHeader("Cache-Control", "public, max-age=86400, immutable")
         return resp
+    }
+
+
+    /**
+     * Native InfuseSync checkpoint protocol (firecore/InfuseSync v1.5.3 API
+     * surface), so Library Mode clients get incremental sync from the bridge
+     * itself instead of a 404 that forces a full crawl — or worse, a
+     * text/plain body where the client expects JSON.
+     *
+     * Stateless by design: any checkpoint id is accepted and every sync
+     * reports the full library as updated. That is correct for a fresh
+     * connect and safe (just not incremental) for later syncs.
+     */
+    private fun handleInfuseSync(
+        cleanUri: String,
+        lowerUri: String,
+        method: Method,
+        params: Map<String, String>,
+        localIp: String,
+        port: Int,
+        isInfuse: Boolean
+    ): Response {
+        val startIndex = getParam(params, "startIndex", "StartIndex").toIntOrNull() ?: 0
+        val limit = getParam(params, "limit", "Limit").toIntOrNull() ?: Int.MAX_VALUE
+        val includeTypes = getParam(params, "includeItemTypes", "IncludeItemTypes")
+            .split(",").map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+
+        fun wants(type: String) = includeTypes.isEmpty() || includeTypes.contains(type)
+
+        return when {
+            // POST /InfuseSync/Checkpoint?deviceId=&userId=
+            lowerUri == "/infusesync/checkpoint" -> {
+                jsonResponse(mapOf("Id" to toMd5Hex("infusesync-checkpoint-$defaultUserId")))
+            }
+            // POST /InfuseSync/Checkpoint/{id}/StartSync -> SyncStats
+            lowerUri.endsWith("/startsync") -> {
+                ensureTvIndex()
+                val all = tgClient.getAllMedia().filter { !it.isHidden }
+                val movies = all.count { isMovie(it) }
+                val episodes = all.count { isSeries(it) || isAnime(it) }
+                jsonResponse(
+                    mapOf(
+                        "UpdatedFolders" to 0,
+                        "RemovedFolders" to 0,
+                        "UpdatedBoxSets" to 0,
+                        "RemovedBoxSets" to 0,
+                        "UpdatedPlaylists" to 0,
+                        "RemovedPlaylists" to 0,
+                        "UpdatedTvShows" to showsByHex.size,
+                        "RemovedTvShows" to 0,
+                        "UpdatedSeasons" to seasonsByHex.size,
+                        "RemovedSeasons" to 0,
+                        "UpdatedVideos" to (movies + episodes),
+                        "RemovedVideos" to 0,
+                        "UpdatedCollectionFolders" to 3,
+                        "UpdatedUserData" to 0
+                    )
+                )
+            }
+            // GET /InfuseSync/Checkpoint/{id}/UpdatedItems
+            lowerUri.endsWith("/updateditems") -> {
+                ensureTvIndex()
+                val items = mutableListOf<Map<String, Any?>>()
+                if (wants("movie")) {
+                    tgClient.getAllMedia().filter { !it.isHidden && isMovie(it) }
+                        .forEach { items.add(toJellyfinItem(it, localIp, port, isInfuse = isInfuse)) }
+                }
+                if (wants("series")) {
+                    showsByHex.values.forEach { items.add(buildSeriesDto(it, localIp, port, isInfuse)) }
+                }
+                if (wants("season")) {
+                    seasonsByHex.values.forEach { items.add(buildSeasonDto(it, localIp, port, isInfuse)) }
+                }
+                if (wants("episode")) {
+                    for (show in showsByHex.values) {
+                        for (season in show.seasons.values) {
+                            season.episodes.forEach {
+                                items.add(
+                                    buildEpisodeDto(
+                                        it, show, season, localIp, port,
+                                        includeMediaSources = false, isInfuse = isInfuse
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                val total = items.size
+                val page = items.drop(startIndex).take(limit)
+                jsonResponse(
+                    mapOf(
+                        "Items" to page,
+                        "TotalRecordCount" to total,
+                        "StartIndex" to startIndex
+                    )
+                )
+            }
+            // GET /InfuseSync/Checkpoint/{id}/RemovedItems
+            lowerUri.endsWith("/removeditems") -> {
+                jsonResponse(
+                    mapOf(
+                        "Items" to emptyList<Any>(),
+                        "TotalRecordCount" to 0,
+                        "StartIndex" to startIndex
+                    )
+                )
+            }
+            // GET /InfuseSync/Checkpoint/{id}/UserData
+            lowerUri.endsWith("/userdata") -> {
+                jsonResponse(
+                    mapOf(
+                        "Items" to emptyList<Any>(),
+                        "TotalRecordCount" to 0,
+                        "StartIndex" to startIndex
+                    )
+                )
+            }
+            // GET /InfuseSync/UserFolders/{userId} -> List<VirtualFolderInfo>
+            lowerUri.startsWith("/infusesync/userfolders") -> {
+                handleVirtualFolders(isInfuse)
+            }
+            else -> {
+                jsonResponse(
+                    mapOf(
+                        "type" to "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+                        "title" to "Not Found",
+                        "status" to 404
+                    ),
+                    Response.Status.NOT_FOUND
+                )
+            }
+        }
     }
 
     private fun handleDisplayPreferences(): Response {
