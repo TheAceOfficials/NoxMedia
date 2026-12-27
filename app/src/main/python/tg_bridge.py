@@ -131,11 +131,32 @@ _auth_state = {
 
 # Active streaming sessions and cache
 _active_streams: Dict[str, Any] = {}
-_file_id_cache: Dict[Tuple[int, int], FileId] = {}
+# Bounded LRU: library scans insert thousands of entries and each resolve adds
+# peer-alias keys; unbounded growth + stale file_references were the cost.
+_FILE_ID_CACHE_MAX_ENTRIES = 1024
+_file_id_cache: OrderedDict[Tuple[int, int], FileId] = OrderedDict()
+
+def _file_id_cache_get(key: Tuple[int, int]) -> Optional[FileId]:
+    obj = _file_id_cache.get(key)
+    if obj is not None:
+        _file_id_cache.move_to_end(key)
+    return obj
+
+def _file_id_cache_put(key: Tuple[int, int], obj: FileId):
+    _file_id_cache[key] = obj
+    _file_id_cache.move_to_end(key)
+    while len(_file_id_cache) > _FILE_ID_CACHE_MAX_ENTRIES:
+        _file_id_cache.popitem(last=False)
+
+def _file_id_cache_pop_message(msg_id: int):
+    # Drop every peer-alias key for this message so a stale file_reference
+    # cannot come back via a different peer form. Same msg_id in another
+    # channel is only a cache miss, never a correctness issue.
+    for k in [k for k in _file_id_cache if k[1] == msg_id]:
+        _file_id_cache.pop(k, None)
 _media_sessions: Dict[Tuple[int, int], Session] = {}
 _dc_auth_keys: Dict[int, bytes] = {}
 _media_session_lock = asyncio.Lock()
-_dc_semaphores: Dict[int, asyncio.Semaphore] = {}
 
 # System architecture detection (32-bit vs 64-bit)
 IS_32BIT: bool = (sys.maxsize <= 2**31 - 1)
@@ -157,11 +178,9 @@ async def _get_dc_pool(dc_id: int) -> asyncio.Queue:
                 _dc_session_pools[dc_id] = q
     return _dc_session_pools[dc_id]
 
-def _get_dc_semaphore(dc_id: int) -> asyncio.Semaphore:
-    if dc_id not in _dc_semaphores:
-        # Strictly maintain 64-bit Build 254 baseline (2 concurrent RPCs per DC)
-        _dc_semaphores[dc_id] = asyncio.Semaphore(2)
-    return _dc_semaphores[dc_id]
+# NOTE: per-DC concurrency is capped by the session pool tokens above
+# (3 concurrent GetFile per DC). A former _get_dc_semaphore(2) helper was
+# dead code and has been removed; wiring it in would have cut throughput.
 _channel_peer_lock = asyncio.Lock()
 _resolved_channels: Dict[int, int] = {}
 _file_id_lock = asyncio.Lock()
@@ -814,7 +833,7 @@ def sync_channel_media(api_id: int, api_hash: str, session_str: str, channel_id:
                 continue
 
             try:
-                _file_id_cache[(chat_id, msg.id)] = FileId.decode(media.file_id)
+                _file_id_cache_put((chat_id, msg.id), FileId.decode(media.file_id))
             except Exception:
                 pass
 
@@ -965,7 +984,7 @@ def scan_channel_batch(api_id: int, api_hash: str, session_str: str, channel_id:
                     continue
 
                 try:
-                    _file_id_cache[(chat_id, msg.id)] = FileId.decode(media.file_id)
+                    _file_id_cache_put((chat_id, msg.id), FileId.decode(media.file_id))
                 except Exception:
                     pass
 
@@ -1338,12 +1357,12 @@ def _get_location_from_file_id(file_id_obj: FileId):
 
 async def _resolve_file_id(client: Client, chat_id: int, msg_id: int) -> Optional[FileId]:
     key = (chat_id, msg_id)
-    cached = _file_id_cache.get(key)
+    cached = _file_id_cache_get(key)
     if cached:
         return cached
 
     async with _file_id_lock:
-        cached = _file_id_cache.get(key)
+        cached = _file_id_cache_get(key)
         if cached:
             return cached
         task = _pending_file_resolutions.get(key)
@@ -1410,9 +1429,9 @@ async def _do_resolve_file_id(client: Client, chat_id: int, msg_id: int, key: Tu
 
     try:
         file_id_obj = FileId.decode(media.file_id)
-        _file_id_cache[key] = file_id_obj
+        _file_id_cache_put(key, file_id_obj)
         for peer in set(target_peers) | {resolved_chat_id}:
-            _file_id_cache[(peer, msg_id)] = file_id_obj
+            _file_id_cache_put((peer, msg_id), file_id_obj)
         return file_id_obj
     except Exception as e:
         print(f"Error decoding file_id for {chat_id}:{msg_id}: {e}", flush=True)
@@ -1509,7 +1528,7 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
             except Exception as e:
                 err_str = str(e)
                 if "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
-                    _file_id_cache.pop((chat_id, msg_id), None)
+                    _file_id_cache_pop_message(msg_id)
                     refreshed = await _resolve_file_id(client, chat_id, msg_id)
                     if refreshed:
                         file_id_obj = refreshed
