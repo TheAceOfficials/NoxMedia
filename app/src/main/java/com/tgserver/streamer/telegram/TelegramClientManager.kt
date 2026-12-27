@@ -2784,7 +2784,10 @@ class TelegramClientManager(private val context: Context) {
             }?.parsedMediaItem
 
         val effectiveChannelId = media?.channelId ?: channelId
-        val totalSize = media?.sizeBytes ?: 50_000_000L
+        // No fake fallback size: unknown media must surface as 404 upstream,
+        // not stream with a made-up Content-Range.
+        val totalSize = media?.sizeBytes?.takeIf { it > 0L }
+            ?: throw IllegalStateException("Media not found: $mediaId")
         val effectiveEnd = if (endByte < startByte || endByte >= totalSize) totalSize - 1 else endByte
         val contentLength = maxOf(0L, effectiveEnd - startByte + 1)
 

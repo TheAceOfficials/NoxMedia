@@ -1208,7 +1208,11 @@ class LocalHttpServer(
         val resolvedMessageId = media?.messageId ?: targetParamAsInt
         val effectiveChannelId = media?.channelId ?: channelId
 
-        val totalSize = media?.sizeBytes ?: 50_000_000L
+        if (media == null || media.sizeBytes <= 0L) {
+            StreamLog.w(TAG, "[Stream] Unknown media target=$targetParam ch=$channelId, returning 404")
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Media not found")
+        }
+        val totalSize = media.sizeBytes
         val mime = if (fileName.contains(".mkv", ignoreCase = true) || uri.contains(".mkv", ignoreCase = true)) {
             "video/x-matroska"
         } else {
@@ -1235,6 +1239,60 @@ class LocalHttpServer(
         }
     }
 
+    private data class ParsedRange(
+        val startByte: Long,
+        val endByte: Long,
+        val isPartial: Boolean,
+        val isNotSatisfiable: Boolean = false
+    )
+
+    /**
+     * Single shared Range parser for Android + iOS handlers.
+     * Valid single range (incl. suffix and end-clamp) -> partial 206.
+     * Start at/past EOF -> not satisfiable (416).
+     * Anything malformed (bad unit, non-numeric, start > end, suffix 0)
+     * -> ignore the header and serve the full body with 200, per RFC 9110.
+     * Multi-range keeps the previous behaviour of serving the first range.
+     */
+    private fun parseRangeHeader(rangeHeader: String?, totalSize: Long): ParsedRange {
+        val full = ParsedRange(0L, totalSize - 1L, isPartial = false)
+        if (rangeHeader.isNullOrBlank() || totalSize <= 0L) return full
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) return full
+        val rangeVal = trimmed.substring(6).substringBefore(',').trim()
+        val dashIndex = rangeVal.indexOf('-')
+        if (dashIndex == -1) return full
+        val startStr = rangeVal.substring(0, dashIndex).trim()
+        val endStr = rangeVal.substring(dashIndex + 1).trim()
+        if (startStr.isEmpty()) {
+            val suffixLen = endStr.toLongOrNull() ?: return full
+            if (suffixLen <= 0L) return full
+            return ParsedRange(maxOf(0L, totalSize - suffixLen), totalSize - 1L, isPartial = true)
+        }
+        val startByte = startStr.toLongOrNull() ?: return full
+        if (startByte < 0L) return full
+        if (startByte >= totalSize) {
+            return ParsedRange(startByte, totalSize - 1L, isPartial = false, isNotSatisfiable = true)
+        }
+        val endByte = if (endStr.isEmpty()) {
+            totalSize - 1L
+        } else {
+            val parsedEnd = endStr.toLongOrNull() ?: return full
+            if (parsedEnd < startByte) return full
+            minOf(parsedEnd, totalSize - 1L)
+        }
+        return ParsedRange(startByte, endByte, isPartial = true)
+    }
+
+    private fun rangeNotSatisfiableResponse(totalSize: Long): Response {
+        return newFixedLengthResponse(
+            Response.Status.RANGE_NOT_SATISFIABLE, "text/plain", "Range not satisfiable"
+        ).apply {
+            addHeader("Content-Range", "bytes */$totalSize")
+            addHeader("Accept-Ranges", "bytes")
+        }
+    }
+
     /**
      * Preserved Android Stream Engine:
      * Confirmed instant and smooth playback on ExoPlayer / Android TV. 100% frozen.
@@ -1254,45 +1312,28 @@ class LocalHttpServer(
         userAgent: String,
         clientIp: String
     ): Response {
-        var startByte = 0L
-        var endByte = totalSize - 1L
-
-        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-            val rangeVal = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
-            val dashIndex = rangeVal.indexOf('-')
-            if (dashIndex != -1) {
-                val startStr = rangeVal.substring(0, dashIndex).trim()
-                val endStr = rangeVal.substring(dashIndex + 1).trim()
-                if (startStr.isEmpty()) {
-                    val suffixLen = endStr.toLongOrNull() ?: 0L
-                    if (suffixLen > 0L) {
-                        startByte = maxOf(0L, totalSize - suffixLen)
-                        endByte = totalSize - 1L
-                    }
-                } else {
-                    startByte = startStr.toLongOrNull() ?: 0L
-                    if (endStr.isNotEmpty()) {
-                        val parsedEnd = endStr.toLongOrNull()
-                        if (parsedEnd != null && parsedEnd in startByte until totalSize) {
-                            endByte = parsedEnd
-                        }
-                    }
-                }
-            }
+        val parsedRange = parseRangeHeader(rangeHeader, totalSize)
+        if (parsedRange.isNotSatisfiable) {
+            return rangeNotSatisfiableResponse(totalSize)
         }
+        val startByte = parsedRange.startByte
+        val endByte = parsedRange.endByte
 
         // Handle HEAD requests immediately without starting Pyrogram stream
         if (session.method == Method.HEAD) {
             val reqLen = endByte - startByte + 1
-            StreamLog.i(TAG, "[Android-Stream] Serving HEAD response: status=${if (rangeHeader != null) "206 Partial Content" else "200 OK"}, length=${if (rangeHeader != null) reqLen else totalSize}")
-            val response = if (rangeHeader != null) {
-                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, "").apply {
+            StreamLog.i(TAG, "[Android-Stream] Serving HEAD response: status=${if (parsedRange.isPartial) "206 Partial Content" else "200 OK"}, length=${if (parsedRange.isPartial) reqLen else totalSize}")
+            // Fixed-length empty stream: NanoHTTPD emits the single
+            // Content-Length itself; a manual header duplicated it.
+            val headLength = if (parsedRange.isPartial) reqLen else totalSize
+            val response = newFixedLengthResponse(
+                if (parsedRange.isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK,
+                mime,
+                java.io.ByteArrayInputStream(ByteArray(0)),
+                headLength
+            ).apply {
+                if (parsedRange.isPartial) {
                     addHeader("Content-Range", "bytes $startByte-$endByte/$totalSize")
-                    addHeader("Content-Length", "$reqLen")
-                }
-            } else {
-                newFixedLengthResponse(Response.Status.OK, mime, "").apply {
-                    addHeader("Content-Length", "$totalSize")
                 }
             }
             response.addHeader("Accept-Ranges", "bytes")
@@ -1314,17 +1355,22 @@ class LocalHttpServer(
             StreamLog.e(TAG, "[Android-Stream] Stream error for $uri: ${e.message}", e)
             val isAuthErr = e.message?.contains("AUTH_KEY_UNREGISTERED", ignoreCase = true) == true ||
                             e.message?.contains("logged out or expired", ignoreCase = true) == true
+            val isNotFound = e.message?.contains("Media not found") == true
             return newFixedLengthResponse(
-                if (isAuthErr) Response.Status.UNAUTHORIZED else Response.Status.INTERNAL_ERROR,
+                when {
+                    isAuthErr -> Response.Status.UNAUTHORIZED
+                    isNotFound -> Response.Status.NOT_FOUND
+                    else -> Response.Status.INTERNAL_ERROR
+                },
                 "text/plain",
                 "Stream error: ${e.message}"
             )
         }
         val elapsed = System.currentTimeMillis() - t0
 
-        StreamLog.i(TAG, "[Android-Stream] Serving Video Stream [${if (rangeHeader != null) "206 Partial Content" else "200 OK"}]: range=${chunk.startByte}-${chunk.endByte}/${chunk.totalSize}, len=${chunk.contentLength} (${StreamTrafficStats.formatBytes(chunk.contentLength)}), mime=$mime (prep: ${elapsed}ms)")
+        StreamLog.i(TAG, "[Android-Stream] Serving Video Stream [${if (parsedRange.isPartial) "206 Partial Content" else "200 OK"}]: range=${chunk.startByte}-${chunk.endByte}/${chunk.totalSize}, len=${chunk.contentLength} (${StreamTrafficStats.formatBytes(chunk.contentLength)}), mime=$mime (prep: ${elapsed}ms)")
 
-        val response = if (rangeHeader != null) {
+        val response = if (parsedRange.isPartial) {
             newFixedLengthResponse(
                 Response.Status.PARTIAL_CONTENT,
                 mime,
@@ -1338,7 +1384,7 @@ class LocalHttpServer(
                 Response.Status.OK,
                 mime,
                 chunk.inputStream,
-                chunk.totalSize
+                chunk.contentLength
             )
         }
 
@@ -1377,44 +1423,27 @@ class LocalHttpServer(
             }
         }
 
-        var startByte = 0L
-        var endByte = totalSize - 1L
-
-        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-            val rangeVal = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
-            val dashIndex = rangeVal.indexOf('-')
-            if (dashIndex != -1) {
-                val startStr = rangeVal.substring(0, dashIndex).trim()
-                val endStr = rangeVal.substring(dashIndex + 1).trim()
-                if (startStr.isEmpty()) {
-                    val suffixLen = endStr.toLongOrNull() ?: 0L
-                    if (suffixLen > 0L) {
-                        startByte = maxOf(0L, totalSize - suffixLen)
-                        endByte = totalSize - 1L
-                    }
-                } else {
-                    startByte = startStr.toLongOrNull() ?: 0L
-                    if (endStr.isNotEmpty()) {
-                        val parsedEnd = endStr.toLongOrNull()
-                        if (parsedEnd != null && parsedEnd in startByte until totalSize) {
-                            endByte = parsedEnd
-                        }
-                    }
-                }
-            }
+        val parsedRange = parseRangeHeader(rangeHeader, totalSize)
+        if (parsedRange.isNotSatisfiable) {
+            return rangeNotSatisfiableResponse(totalSize)
         }
+        val startByte = parsedRange.startByte
+        val endByte = parsedRange.endByte
 
         if (session.method == Method.HEAD) {
             val reqLen = endByte - startByte + 1
-            StreamLog.i(TAG, "[iOS-Stream] Serving HEAD response: status=${if (rangeHeader != null) "206 Partial Content" else "200 OK"}, length=${if (rangeHeader != null) reqLen else totalSize}")
-            val response = if (rangeHeader != null) {
-                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, "").apply {
+            StreamLog.i(TAG, "[iOS-Stream] Serving HEAD response: status=${if (parsedRange.isPartial) "206 Partial Content" else "200 OK"}, length=${if (parsedRange.isPartial) reqLen else totalSize}")
+            // Fixed-length empty stream: NanoHTTPD emits the single
+            // Content-Length itself; a manual header duplicated it.
+            val headLength = if (parsedRange.isPartial) reqLen else totalSize
+            val response = newFixedLengthResponse(
+                if (parsedRange.isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK,
+                mime,
+                java.io.ByteArrayInputStream(ByteArray(0)),
+                headLength
+            ).apply {
+                if (parsedRange.isPartial) {
                     addHeader("Content-Range", "bytes $startByte-$endByte/$totalSize")
-                    addHeader("Content-Length", "$reqLen")
-                }
-            } else {
-                newFixedLengthResponse(Response.Status.OK, mime, "").apply {
-                    addHeader("Content-Length", "$totalSize")
                 }
             }
             response.addHeader("Accept-Ranges", "bytes")
@@ -1441,17 +1470,22 @@ class LocalHttpServer(
             StreamLog.e(TAG, "[iOS-Stream] Stream error for $uri: ${e.message}", e)
             val isAuthErr = e.message?.contains("AUTH_KEY_UNREGISTERED", ignoreCase = true) == true ||
                             e.message?.contains("logged out or expired", ignoreCase = true) == true
+            val isNotFound = e.message?.contains("Media not found") == true
             return newFixedLengthResponse(
-                if (isAuthErr) Response.Status.UNAUTHORIZED else Response.Status.INTERNAL_ERROR,
+                when {
+                    isAuthErr -> Response.Status.UNAUTHORIZED
+                    isNotFound -> Response.Status.NOT_FOUND
+                    else -> Response.Status.INTERNAL_ERROR
+                },
                 "text/plain",
                 "Stream error: ${e.message}"
             )
         }
         val elapsed = System.currentTimeMillis() - t0
 
-        StreamLog.i(TAG, "[iOS-Stream] Serving iOS Stream [${if (rangeHeader != null) "206 Partial Content" else "200 OK"}]: range=${chunk.startByte}-${chunk.endByte}/${chunk.totalSize}, len=${chunk.contentLength} (${StreamTrafficStats.formatBytes(chunk.contentLength)}), mime=$mime (prep: ${elapsed}ms)")
+        StreamLog.i(TAG, "[iOS-Stream] Serving iOS Stream [${if (parsedRange.isPartial) "206 Partial Content" else "200 OK"}]: range=${chunk.startByte}-${chunk.endByte}/${chunk.totalSize}, len=${chunk.contentLength} (${StreamTrafficStats.formatBytes(chunk.contentLength)}), mime=$mime (prep: ${elapsed}ms)")
 
-        val response = if (rangeHeader != null) {
+        val response = if (parsedRange.isPartial) {
             newFixedLengthResponse(
                 Response.Status.PARTIAL_CONTENT,
                 mime,
@@ -1465,7 +1499,7 @@ class LocalHttpServer(
                 Response.Status.OK,
                 mime,
                 chunk.inputStream,
-                chunk.totalSize
+                chunk.contentLength
             )
         }
 
