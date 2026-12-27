@@ -2814,7 +2814,7 @@ class TelegramClientManager(private val context: Context) {
                 val diskMb = activeCfg.diskCacheMb
                 val bufMb = activeCfg.bufferPipelineMb
                 try {
-                    bridge.callAttr("configure_cache", streamCacheDir, diskMb, bufMb)
+                    bridge.callAttr("configure_cache", streamCacheDir, diskMb, bufMb, activeCfg.streamSessionCount)
                 } catch (ce: Exception) {
                     Log.w(TAG, "configure_cache notice: ${ce.message}")
                 }
@@ -3094,18 +3094,18 @@ class TelegramClientManager(private val context: Context) {
         }
     }
 
-    fun updateStreamCacheConfig(diskCacheMb: Int, bufferPipelineMb: Int) {
+    fun updateStreamCacheConfig(diskCacheMb: Int, bufferPipelineMb: Int, streamSessionCount: Int = 6) {
         try {
             val bridge = getPyBridge() ?: return
             val cacheFolder = File(context.cacheDir, "stream_cache").apply { mkdirs() }.absolutePath
-            bridge.callAttr("configure_cache", cacheFolder, diskCacheMb, bufferPipelineMb)
+            bridge.callAttr("configure_cache", cacheFolder, diskCacheMb, bufferPipelineMb, streamSessionCount.coerceIn(3, 8))
             try {
                 val logFile = StreamLog.getLogFilePath()
                 if (logFile.isNotBlank()) {
                     bridge.callAttr("configure_stream_logger", logFile)
                 }
             } catch (_: Exception) {}
-            Log.d(TAG, "Stream cache configured: dir=$cacheFolder, diskCacheMb=$diskCacheMb, bufferMb=$bufferPipelineMb")
+            Log.d(TAG, "Stream cache configured: dir=$cacheFolder, diskCacheMb=$diskCacheMb, bufferMb=$bufferPipelineMb, sessions=${streamSessionCount.coerceIn(3, 8)}")
         } catch (e: Exception) {
             Log.e(TAG, "Error updating stream cache config: ${e.message}", e)
         }
@@ -3226,6 +3226,7 @@ class TelegramClientManager(private val context: Context) {
                 appendLine("Server Port     : $port")
                 appendLine("Disk Cache MB   : $diskCacheMb")
                 appendLine("Buffer Pipe MB  : $bufferMb")
+                appendLine("Stream Sessions : ${prefs.getInt("stream_session_count", 6).coerceIn(3, 8)}")
                 appendLine("Total Entries   : ${logs.size}")
                 appendLine("==================================================")
                 appendLine()

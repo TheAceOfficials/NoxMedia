@@ -162,26 +162,54 @@ _media_session_lock = asyncio.Lock()
 # System architecture detection (32-bit vs 64-bit)
 IS_32BIT: bool = (sys.maxsize <= 2**31 - 1)
 
-# Multi-Session MTProto Connection Pool (3 distinct TCP sockets per DC for high-throughput streaming without single-socket head-of-line blocking)
-_POOL_SIZE_32BIT = 3
-_POOL_SIZE_64BIT = 3
+# Multi-Session MTProto Connection Pool: N distinct TCP sockets per DC.
+# Measured 27 Dec 2026 on a low-end device: each session sustains only
+# ~0.49 MiB/s, so the old 3 sessions capped throughput at ~12 Mbps —
+# below a 15.41 Mbps file's bitrate, draining the player buffer. The
+# session count is user-configurable (default 6, range 3-8); sessions
+# are created lazily on first use per index, so raising the count does
+# not slow startup. The pool holds one extra token beyond the worker
+# count so a hedged head-chunk fetch (Phase 2) never waits for a slot
+# while all workers are busy.
+_STREAM_SESSION_COUNT_DEFAULT = 6
+_STREAM_SESSION_COUNT_MIN = 3
+_STREAM_SESSION_COUNT_MAX = 8
+_stream_session_count: int = _STREAM_SESSION_COUNT_DEFAULT
 _dc_session_pools: Dict[int, asyncio.Queue] = {}
+_dc_pool_token_counts: Dict[int, int] = {}
+_dc_pool_next_idx: Dict[int, int] = {}
 _pool_init_lock = asyncio.Lock()
 
+def _desired_pool_tokens() -> int:
+    # Workers + 1 dedicated hedge slot.
+    return _stream_session_count + 1
+
 async def _get_dc_pool(dc_id: int) -> asyncio.Queue:
-    if dc_id not in _dc_session_pools:
-        async with _pool_init_lock:
-            if dc_id not in _dc_session_pools:
-                q = asyncio.Queue()
-                pool_size = _POOL_SIZE_32BIT if IS_32BIT else _POOL_SIZE_64BIT
-                for idx in range(pool_size):
-                    q.put_nowait(idx)
-                _dc_session_pools[dc_id] = q
-    return _dc_session_pools[dc_id]
+    async with _pool_init_lock:
+        q = _dc_session_pools.get(dc_id)
+        if q is None:
+            q = asyncio.Queue()
+            _dc_session_pools[dc_id] = q
+            _dc_pool_token_counts[dc_id] = 0
+            _dc_pool_next_idx[dc_id] = 0
+        # Grow lazily if the configured session count was raised. Fresh
+        # indexes are used so a token can never duplicate an in-flight one.
+        while _dc_pool_token_counts[dc_id] < _desired_pool_tokens():
+            q.put_nowait(_dc_pool_next_idx[dc_id])
+            _dc_pool_next_idx[dc_id] += 1
+            _dc_pool_token_counts[dc_id] += 1
+    return q
+
+def _pool_release(dc_id: int, pool: asyncio.Queue, session_idx: int):
+    # Shrink lazily: if the configured count was lowered, excess tokens
+    # are dropped as they return instead of going back into the pool.
+    if _dc_pool_token_counts.get(dc_id, 0) > _desired_pool_tokens():
+        _dc_pool_token_counts[dc_id] -= 1
+        return
+    pool.put_nowait(session_idx)
 
 # NOTE: per-DC concurrency is capped by the session pool tokens above
-# (3 concurrent GetFile per DC). A former _get_dc_semaphore(2) helper was
-# dead code and has been removed; wiring it in would have cut throughput.
+# (session count + 1 hedge slot concurrent GetFile per DC).
 _channel_peer_lock = asyncio.Lock()
 _resolved_channels: Dict[int, int] = {}
 _file_id_lock = asyncio.Lock()
@@ -220,11 +248,18 @@ def _log_stream(msg: str, level: str = "I"):
         except Exception:
             pass
 
-def configure_cache(cache_dir: str, max_disk_mb: int, buffer_mb: int):
-    global _disk_cache_dir, _disk_cache_max_mb, _buffer_pipeline_mb
+def configure_cache(cache_dir: str, max_disk_mb: int, buffer_mb: int, session_count: int = _STREAM_SESSION_COUNT_DEFAULT):
+    global _disk_cache_dir, _disk_cache_max_mb, _buffer_pipeline_mb, _stream_session_count
     _disk_cache_dir = cache_dir
     _disk_cache_max_mb = int(max_disk_mb)
     _buffer_pipeline_mb = max(2, int(buffer_mb))
+    try:
+        new_count = max(_STREAM_SESSION_COUNT_MIN, min(_STREAM_SESSION_COUNT_MAX, int(session_count)))
+    except Exception:
+        new_count = _STREAM_SESSION_COUNT_DEFAULT
+    if new_count != _stream_session_count:
+        _log_stream(f"Stream session count {_stream_session_count} -> {new_count} (applies to new streams; pool resizes lazily)")
+        _stream_session_count = new_count
     if _disk_cache_dir and not os.path.exists(_disk_cache_dir):
         try:
             os.makedirs(_disk_cache_dir, exist_ok=True)
@@ -1569,7 +1604,7 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
                 await asyncio.sleep(0.2)
         return None
     finally:
-        pool.put_nowait(session_idx)
+        _pool_release(dc_id, pool, session_idx)
 
 async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, expected_len: Optional[int] = None) -> Optional[bytes]:
     key = (chat_id, msg_id, fetch_off)
@@ -1869,8 +1904,10 @@ class VirtualStreamSession:
                 except (asyncio.TimeoutError, Exception):
                     pass
 
-            # Worker Concurrency: 3 workers across 3 striped MTProto sessions
-            MAX_IN_FLIGHT = 3
+            # Worker concurrency = configured session count (default 6).
+            # Snapshot at stream start: a settings change applies to new
+            # streams, never reshapes a running pipeline mid-flight.
+            MAX_IN_FLIGHT = _stream_session_count
             next_task_idx = next_seq_to_emit
             completed_chunks: Dict[int, bytes] = {}
             active_tasks_map: Dict[asyncio.Task, int] = {}
@@ -1906,7 +1943,7 @@ class VirtualStreamSession:
                     # partial must stay within the pipeline limit. The deque was
                     # previously uncounted, so buffered RAM could grow unbounded.
                     deque_chunks = (self.chunk_deque_bytes + (1024 * 1024) - 1) // (1024 * 1024)
-                    buffered_chunks = self.queue.qsize() + len(completed_chunks) + deque_chunks + (1 if self.current_partial else 0)
+                    buffered_chunks = self.queue.qsize() + len(completed_chunks) + deque_chunks + len(active_tasks_map) + (1 if self.current_partial else 0)
                     if buffered_chunks >= self.queue.maxsize:
                         break
                     t_idx = next_task_idx
