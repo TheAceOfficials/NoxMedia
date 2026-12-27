@@ -97,6 +97,29 @@ jobs:
           cp app/build/outputs/apk/armv7/debug/app-armv7-debug.apk output/NoxMedia-armeabi-v7a.apk
           cp app/build/outputs/apk/universal/debug/app-universal-debug.apk output/NoxMedia-universal.apk
           ls -lh output/
+      - name: Upload arm64 APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoxMedia-arm64-v8a
+          path: output/NoxMedia-arm64-v8a.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload armeabi-v7a APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoxMedia-armeabi-v7a
+          path: output/NoxMedia-armeabi-v7a.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Universal APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoxMedia-universal
+          path: output/NoxMedia-universal.apk
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Publish to GitHub Releases
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/beta' || startsWith(github.ref, 'refs/tags/v')

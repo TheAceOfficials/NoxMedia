@@ -58,7 +58,15 @@ class JellyfinBridge(
     val defaultUserId = "a1b2c3d4e5f64789a0b1c2d3e4f5a6b7"
     val defaultSessionId = "e1f2a3b4c5d64789a0b1c2d3e4f5a6b8"
     val defaultUserName = "NoxMedia"
-    val accessToken = "nox_token_12345"
+    // Real Jellyfin access tokens are 32-character hex strings. Strict clients
+    // validate the shape during the fresh-connect flow, so issue the same format.
+    // The bridge never validates the token, so already-connected clients that
+    // still present an older token keep working.
+    val accessToken = "a94a8fe5ccb19ba61c4c0873d391e987"
+
+    // InfuseSync plugin GUID (022a3003-993f-45f1-8565-87d12af2e12a) in the
+    // 32-hex "N" format Jellyfin uses on the wire.
+    val INFUSESYNC_PLUGIN_ID = "022a3003993f45f1856587d12af2e12a"
 
     // Fixed canonical 32-hex GUIDs for root virtual libraries
     val libMoviesHex = "10000000000000000000000000000001"
@@ -613,7 +621,29 @@ class JellyfinBridge(
                 u.startsWith("/scheduledtasks") ||
                 u.startsWith("/playback") ||
                 u.startsWith("/infusesync") ||
-                u.startsWith("/environment")
+                u.startsWith("/environment") ||
+                u.startsWith("/plugins") ||
+                u.startsWith("/genres") ||
+                u.startsWith("/musicgenres") ||
+                u.startsWith("/studios") ||
+                u.startsWith("/persons") ||
+                u.startsWith("/artists") ||
+                u.startsWith("/playlists") ||
+                u.startsWith("/collections") ||
+                u.startsWith("/years") ||
+                u.startsWith("/devices") ||
+                u.startsWith("/packages") ||
+                u.startsWith("/repositories") ||
+                u.startsWith("/auth") ||
+                u.startsWith("/useritems") ||
+                u.startsWith("/userplayeditems") ||
+                u.startsWith("/userfavoriteitems") ||
+                u.startsWith("/mediasegments") ||
+                u.startsWith("/hints") ||
+                u.startsWith("/suggestions") ||
+                u.startsWith("/channels") ||
+                u.startsWith("/trailers") ||
+                u.startsWith("/syncplay")
     }
 
     /**
@@ -649,9 +679,25 @@ class JellyfinBridge(
         val config = configProvider()
         val isInfuse = isInfuseClient(headers)
 
-        StreamLog.i(TAG, "[$method] $cleanUri params=$params (from ${session.remoteIpAddress ?: "unknown"}) [isInfuse=$isInfuse]")
+        // Never log credential-bearing query values (api_key/token/password).
+        val safeParams = params.mapValues { (key, value) ->
+            val k = key.lowercase()
+            if (k.contains("key") || k.contains("token") || k.contains("password") || k == "pw") {
+                "<redacted>"
+            } else value
+        }
+        val authScheme = when {
+            (headers["authorization"] ?: headers["Authorization"] ?: "")
+                .startsWith("MediaBrowser", ignoreCase = true) -> "MediaBrowser"
+            headers.containsKey("x-emby-authorization") || headers.containsKey("X-Emby-Authorization") -> "X-Emby-Authorization"
+            headers.containsKey("x-emby-token") || headers.containsKey("X-Emby-Token") -> "X-Emby-Token"
+            params.keys.any { it.equals("api_key", ignoreCase = true) } -> "api_key"
+            params.keys.any { it.equals("ApiKey", ignoreCase = false) } -> "ApiKey"
+            else -> "none"
+        }
+        StreamLog.i(TAG, "[$method] $cleanUri params=$safeParams (from ${session.remoteIpAddress ?: "unknown"}) [isInfuse=$isInfuse auth=$authScheme]")
 
-        return try {
+        val response = try {
             when {
                 // Root landing / server handshake / sign-in picker
                 lowerUri == "/" || lowerUri == "" || lowerUri == "/login" || lowerUri.matches(rootHexPathRegex) -> {
@@ -671,13 +717,20 @@ class JellyfinBridge(
                 lowerUri == "/system/endpoint" -> {
                     jsonResponse(mapOf("LocalAddress" to "http://$localIp:${config.port}", "IsInNetwork" to true))
                 }
+                lowerUri == "/system/ping" -> {
+                    NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "text/plain", "Jellyfin Server")
+                }
 
                 // ================= 2. Authentication & User Profile =================
                 lowerUri == "/users/public" -> {
                     handleUsersPublic()
                 }
+                lowerUri == "/users" -> {
+                    // Real server returns a bare array of UserDto here.
+                    handleUsersPublic()
+                }
                 lowerUri == "/users/authenticatebyname" -> {
-                    handleAuthenticateByName(session, params)
+                    handleAuthenticateByName(session, params, headers)
                 }
                 lowerUri == "/users/me" -> {
                     handleGetUser(defaultUserName)
@@ -696,6 +749,11 @@ class JellyfinBridge(
                 }
                 lowerUri.startsWith("/library/virtualfolders") -> {
                     handleVirtualFolders(isInfuse)
+                }
+                lowerUri.startsWith("/library/mediafolders") -> {
+                    // Library Mode clients enumerate media folders during the
+                    // connect/sync flow; same QueryResult shape as user views.
+                    handleViews(isInfuse)
                 }
                 lowerUri == "/libraries/availableoptions" -> {
                     jsonResponse(
@@ -859,6 +917,18 @@ class JellyfinBridge(
                 }
 
                 // ================= 11. Sessions, Capabilities & Sync Stubs =================
+                lowerUri == "/sessions" -> {
+                    // Real server returns a bare array of SessionInfoDto.
+                    jsonResponse(
+                        listOf(
+                            buildSessionInfo(
+                                defaultUserName,
+                                session.remoteIpAddress,
+                                parseClientAuthHeader(headers)
+                            )
+                        )
+                    )
+                }
                 lowerUri.startsWith("/sessions/playing") -> {
                     noContentResponse()
                 }
@@ -869,13 +939,120 @@ class JellyfinBridge(
                     handleDisplayPreferences()
                 }
                 lowerUri.startsWith("/localization") -> {
-                    jsonResponse(emptyList<Any>())
+                    handleLocalization(lowerUri)
                 }
                 lowerUri == "/quickconnect/enabled" -> {
                     jsonResponse(false)
                 }
+                lowerUri.startsWith("/quickconnect") -> {
+                    // QuickConnect is disabled; answer in-shape instead of the
+                    // generic Items object so strict decoders do not fail.
+                    if (lowerUri.endsWith("/initiate")) {
+                        jsonResponse(mapOf("Secret" to "", "Code" to ""))
+                    } else {
+                        jsonResponse(mapOf("Authenticated" to false))
+                    }
+                }
+                lowerUri == "/plugins" -> {
+                    // Report InfuseSync as installed and active. The bridge
+                    // serves its checkpoint protocol natively (see the
+                    // /InfuseSync handlers), so Library Mode clients sync
+                    // incrementally instead of trying to install a plugin
+                    // package this server cannot load.
+                    jsonResponse(
+                        listOf(
+                            mapOf(
+                                "Name" to "InfuseSync",
+                                "Version" to "1.5.3.0",
+                                "Description" to "Track media changes while Infuse clients are offline to decrease sync times",
+                                "Id" to INFUSESYNC_PLUGIN_ID,
+                                "CanUninstall" to false,
+                                "HasImage" to false,
+                                "Status" to "Active"
+                            )
+                        )
+                    )
+                }
+                lowerUri.startsWith("/plugins/") -> {
+                    // Plugin configuration / enable / disable: accept in-shape.
+                    if (lowerUri.endsWith("/configuration") && method == Method.GET) {
+                        jsonResponse(emptyMap<String, Any>())
+                    } else {
+                        noContentResponse()
+                    }
+                }
+                lowerUri == "/packages" -> {
+                    // PackageInfo is the one Jellyfin schema with lowercase keys.
+                    jsonResponse(
+                        listOf(
+                            mapOf(
+                                "name" to "InfuseSync",
+                                "description" to "Track media changes while Infuse clients are offline to decrease sync times",
+                                "overview" to "InfuseSync tracks media changes to decrease sync times with Infuse clients.",
+                                "owner" to "Firecore",
+                                "category" to "General",
+                                "guid" to INFUSESYNC_PLUGIN_ID,
+                                "versions" to listOf(
+                                    mapOf(
+                                        "version" to "1.5.3.0",
+                                        "targetAbi" to "12.0.0.0",
+                                        "repositoryName" to "Firecore",
+                                        "repositoryUrl" to "https://files.firecore.com/jellyfin/manifest.json",
+                                        "VersionNumber" to "1.5.3.0"
+                                    )
+                                )
+                            )
+                        )
+                    )
+                }
+                lowerUri.startsWith("/packages/") -> {
+                    // Install/uninstall requests: the plugin surface is served
+                    // natively, so acknowledge like a real server (204).
+                    noContentResponse()
+                }
+                lowerUri == "/repositories" -> {
+                    if (method == Method.POST) {
+                        noContentResponse()
+                    } else {
+                        jsonResponse(
+                            listOf(
+                                mapOf(
+                                    "Name" to "Jellyfin Stable",
+                                    "Url" to "https://repo.jellyfin.org/files/plugin/manifest.json",
+                                    "Enabled" to true
+                                ),
+                                mapOf(
+                                    "Name" to "Firecore",
+                                    "Url" to "https://files.firecore.com/jellyfin/manifest.json",
+                                    "Enabled" to true
+                                )
+                            )
+                        )
+                    }
+                }
+                lowerUri == "/system/restart" || lowerUri == "/system/shutdown" -> {
+                    // Plugin installers ask the server to restart to load the
+                    // plugin. The bridge needs no restart; acknowledge only,
+                    // never actually stop the server mid-connect.
+                    StreamLog.i(TAG, "Ignoring $lowerUri (bridge serves plugin surface natively)")
+                    noContentResponse()
+                }
+                lowerUri.startsWith("/devices") -> {
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
+                lowerUri.startsWith("/syncplay") -> {
+                    jsonResponse(emptyList<Any>())
+                }
+                lowerUri.startsWith("/genres") || lowerUri.startsWith("/musicgenres") ||
+                        lowerUri.startsWith("/studios") || lowerUri.startsWith("/persons") ||
+                        lowerUri.startsWith("/artists") || lowerUri.startsWith("/playlists") ||
+                        lowerUri.startsWith("/collections") || lowerUri.startsWith("/years") -> {
+                    // Library-sync enumeration endpoints: empty QueryResult in
+                    // the correct shape instead of a static-asset 404.
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
                 lowerUri == "/branding/configuration" -> {
-                    jsonResponse(mapOf("CustomCss" to "", "SplashscreenEnabled" to false))
+                    jsonResponse(mapOf("LoginDisclaimer" to "", "CustomCss" to "", "SplashscreenEnabled" to false))
                 }
                 lowerUri == "/branding/css" -> {
                     NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "text/css", "")
@@ -890,20 +1067,63 @@ class JellyfinBridge(
                     NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "text/plain", "")
                 }
                 lowerUri.startsWith("/infusesync") -> {
-                    NanoHTTPD.newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
+                    handleInfuseSync(cleanUri, lowerUri, method, params, localIp, config.port, isInfuse)
                 }
                 lowerUri.startsWith("/environment") -> {
                     jsonResponse(mapOf("Path" to "/media"))
                 }
+                lowerUri.startsWith("/auth/keys") -> {
+                    if (method == Method.GET) jsonResponse(emptyList<Any>()) else noContentResponse()
+                }
+                lowerUri.startsWith("/userplayeditems") || lowerUri.startsWith("/userfavoriteitems") -> {
+                    val itemId = cleanUri.substringAfterLast("/")
+                    jsonResponse(
+                        mapOf(
+                            "ItemId" to itemId,
+                            "Played" to lowerUri.startsWith("/userplayeditems"),
+                            "IsFavorite" to lowerUri.startsWith("/userfavoriteitems"),
+                            "PlayCount" to 0,
+                            "PlaybackPositionTicks" to 0L,
+                            "LastPlayedDate" to getIsoTimestamp()
+                        )
+                    )
+                }
+                lowerUri.startsWith("/mediasegments") -> {
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
+                lowerUri.startsWith("/hints") -> {
+                    jsonResponse(mapOf("SearchHints" to emptyList<Any>(), "TotalRecordCount" to 0))
+                }
+                lowerUri.startsWith("/suggestions") || lowerUri.startsWith("/channels") ||
+                        lowerUri.startsWith("/trailers") -> {
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
 
                 else -> {
-                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                    // Unknown Jellyfin route: answer like a real server
+                    // (404 ProblemDetails) instead of a 200 Items object,
+                    // which strict clients surface as "Unexpected server
+                    // response" when they expected a different shape.
+                    StreamLog.w(TAG, "Unknown Jellyfin route: [$method] $cleanUri")
+                    jsonResponse(
+                        mapOf(
+                            "type" to "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+                            "title" to "Not Found",
+                            "status" to 404,
+                            "detail" to "No route matches $cleanUri"
+                        ),
+                        Response.Status.NOT_FOUND
+                    )
                 }
             }
         } catch (e: Exception) {
             StreamLog.e(TAG, "Error handling Jellyfin request: ${e.message}", e)
             jsonResponse(mapOf("error" to (e.message ?: "Internal Server Error")), Response.Status.INTERNAL_ERROR)
         }
+        // One-line outcome so a failed client connect shows exactly which
+        // endpoint was hit last and what the bridge answered.
+        StreamLog.i(TAG, "[$method] $cleanUri -> ${response.status.requestStatus} ${response.mimeType ?: "no-content-type"}")
+        return response
     }
 
     // --- Endpoint Handlers ---
@@ -921,6 +1141,7 @@ class JellyfinBridge(
 
         if (!isPublic) {
             info["OperatingSystemDisplayName"] = "Android / Linux"
+            info["PackageName"] = "Jellyfin.Server"
             info["HasPendingRestart"] = false
             info["IsShuttingDown"] = false
             info["SupportsLibraryMonitor"] = true
@@ -988,7 +1209,35 @@ class JellyfinBridge(
             "AllowClientLogUpload" to false,
             "DummyChapterDuration" to 300,
             "ResourcePath" to "",
-            "FindMetadataFromHiddenPaths" to false
+            "FindMetadataFromHiddenPaths" to false,
+            "EnableLegacyAuthorization" to false,
+            "ActivityLogRetentionDays" to 30,
+            "MinResumePct" to 5,
+            "MaxResumePct" to 90,
+            "MinResumeDurationSeconds" to 300,
+            "RemoteClientBitrateLimit" to 0,
+            "EnableFolderView" to false,
+            "DisplaySpecialsWithinSeasons" to false,
+            "PluginRepositories" to listOf(
+                mapOf(
+                    "Name" to "Jellyfin Stable",
+                    "Url" to "https://repo.jellyfin.org/files/plugin/manifest.json",
+                    "Enabled" to true
+                ),
+                mapOf(
+                    "Name" to "Firecore",
+                    "Url" to "https://files.firecore.com/jellyfin/manifest.json",
+                    "Enabled" to true
+                )
+            ),
+            "CorsHosts" to listOf("*"),
+            "PathSubstitutions" to emptyList<String>(),
+            "EnableLibraryMonitor" to true,
+            "LibraryScanFanoutConcurrency" to 0,
+            "LibraryMetadataRefreshConcurrency" to 0,
+            "AllowSegmentDeletion" to false,
+            "EnableAudioNormalization" to false,
+            "EnableVideoAudioNormalization" to false
         )
         return jsonResponse(config)
     }
@@ -1012,19 +1261,37 @@ class JellyfinBridge(
                 "DisplayMissingEpisodes" to false,
                 "GroupedFolders" to emptyList<String>(),
                 "SubtitleMode" to "Default",
+                "DisplayCollectionsView" to false,
                 "OrderedViews" to emptyList<String>(),
                 "LatestItemsExcludes" to emptyList<String>(),
                 "MyMediaExcludes" to emptyList<String>(),
                 "HidePlayedInLatest" to false,
                 "RememberAudioSelections" to true,
                 "RememberSubtitleSelections" to true,
-                "EnableNextEpisodeAutoPlay" to true
+                "EnableNextEpisodeAutoPlay" to true,
+                "EnableLocalPassword" to false,
+                "AudioLanguagePreference" to "eng",
+                "CastReceiverId" to ""
             ),
+            // Full UserPolicy shape. The EnableAll* flags matter most: without
+            // them a strict client decoding defaults sees EnabledFolders=[] and
+            // concludes the user has access to no libraries at all, which fails
+            // the fresh-connect validation even though browsing with a cached
+            // session keeps working.
             "Policy" to mapOf(
                 "IsAdministrator" to true,
                 "IsHidden" to false,
+                "EnableCollectionManagement" to true,
+                "EnableSubtitleManagement" to true,
+                "EnableLyricManagement" to true,
                 "IsDisabled" to false,
+                "BlockedTags" to emptyList<String>(),
+                "AllowedTags" to emptyList<String>(),
                 "EnableUserPreferenceAccess" to true,
+                "AccessSchedules" to emptyList<String>(),
+                "BlockUnratedItems" to emptyList<String>(),
+                "EnableRemoteControlOfOtherUsers" to true,
+                "EnableSharedDeviceControl" to true,
                 "EnableRemoteAccess" to true,
                 "EnableLiveTvManagement" to true,
                 "EnableLiveTvAccess" to true,
@@ -1032,14 +1299,29 @@ class JellyfinBridge(
                 "EnableAudioPlaybackTranscoding" to true,
                 "EnableVideoPlaybackTranscoding" to true,
                 "EnablePlaybackRemuxing" to true,
-                "EnableContentDownloading" to true,
+                "ForceRemoteSourceTranscoding" to false,
                 "EnableContentDeletion" to false,
+                "EnableContentDeletionFromFolders" to emptyList<String>(),
+                "EnableContentDownloading" to true,
                 "EnableSyncTranscoding" to false,
+                "EnableMediaConversion" to false,
+                "EnabledDevices" to emptyList<String>(),
+                "EnableAllDevices" to true,
+                "EnabledChannels" to emptyList<String>(),
+                "EnableAllChannels" to true,
+                "EnabledFolders" to emptyList<String>(),
+                "EnableAllFolders" to true,
+                "InvalidLoginAttemptCount" to 0,
+                "LoginAttemptsBeforeLockout" to -1,
+                "MaxActiveSessions" to 0,
                 "EnablePublicSharing" to false,
+                "BlockedMediaFolders" to emptyList<String>(),
                 "BlockedChannels" to emptyList<String>(),
                 "PublicChannels" to emptyList<String>(),
-                "EnabledChannels" to emptyList<String>(),
-                "EnabledFolders" to emptyList<String>(),
+                "RemoteClientBitrateLimit" to 0,
+                "AuthenticationProviderId" to "Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider",
+                "PasswordResetProviderId" to "Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider",
+                "SyncPlayAccess" to "CreateAndJoinGroups",
                 "SimultaneousStreamLimit" to 0,
                 "DeviceAccessMode" to "All"
             )
@@ -1050,7 +1332,82 @@ class JellyfinBridge(
         return jsonResponse(listOf(buildUserDto(defaultUserName)))
     }
 
-    private fun handleAuthenticateByName(session: IHTTPSession, params: Map<String, String>): Response {
+    /**
+     * Parses the Jellyfin/Emby client identification header, e.g.
+     * `MediaBrowser Client="Infuse", Device="iPad", DeviceId="...", Version="8.3"`.
+     * Returns the quoted key/value pairs; empty when the header is absent.
+     */
+    private fun parseClientAuthHeader(headers: Map<String, String>): Map<String, String> {
+        val raw = headers["x-emby-authorization"] ?: headers["X-Emby-Authorization"]
+            ?: headers["authorization"] ?: headers["Authorization"] ?: return emptyMap()
+        val result = mutableMapOf<String, String>()
+        Regex("""(\w+)="([^"]*)"""").findAll(raw).forEach { match ->
+            result[match.groupValues[1].lowercase()] = match.groupValues[2]
+        }
+        return result
+    }
+
+    /**
+     * Full SessionInfoDto shape. Strict clients decode several of these fields
+     * as non-optional during the fresh-connect flow, so keep the complete set
+     * even though most values are static for this bridge.
+     */
+    private fun buildSessionInfo(
+        username: String,
+        remoteIp: String?,
+        clientInfo: Map<String, String> = emptyMap()
+    ): Map<String, Any?> {
+        val isoNow = getIsoTimestamp()
+        return mapOf(
+            "PlayState" to mapOf(
+                "CanSeek" to true,
+                "IsPaused" to false,
+                "IsMuted" to false,
+                "VolumeLevel" to 100,
+                "PositionTicks" to 0L,
+                "RepeatMode" to "RepeatNone",
+                "PlaybackOrder" to "Default",
+                "SubtitleStreamIndex" to -1,
+                "AudioStreamIndex" to -1,
+                "PlayMethod" to "DirectPlay"
+            ),
+            "AdditionalUsers" to emptyList<String>(),
+            "Capabilities" to mapOf(
+                "PlayableMediaTypes" to listOf("Audio", "Video"),
+                "SupportedCommands" to emptyList<String>(),
+                "SupportsMediaControl" to true,
+                "SupportsContentUploading" to false,
+                "SupportsPersistentIdentifier" to true
+            ),
+            "RemoteEndPoint" to (remoteIp ?: "127.0.0.1"),
+            "PlayableMediaTypes" to listOf("Audio", "Video"),
+            "Id" to defaultSessionId,
+            "UserId" to defaultUserId,
+            "UserName" to username,
+            "Client" to (clientInfo["client"]?.takeIf { it.isNotBlank() } ?: "Infuse"),
+            "LastActivityDate" to isoNow,
+            "LastPlaybackCheckIn" to isoNow,
+            "DeviceName" to (clientInfo["device"]?.takeIf { it.isNotBlank() } ?: "Client Device"),
+            "DeviceType" to (clientInfo["device"]?.takeIf { it.isNotBlank() } ?: "Client Device"),
+            "NowPlayingQueue" to emptyList<String>(),
+            "NowPlayingQueueFullItems" to emptyList<String>(),
+            "DeviceId" to (clientInfo["deviceid"]?.takeIf { it.isNotBlank() } ?: "nox_device_1"),
+            "ApplicationVersion" to (clientInfo["version"]?.takeIf { it.isNotBlank() } ?: "1.0.0"),
+            "IsActive" to true,
+            "SupportsMediaControl" to true,
+            "SupportsRemoteControl" to true,
+            "HasCustomDeviceName" to false,
+            "ServerId" to serverId,
+            "SupportedCommands" to emptyList<String>(),
+            "HasCustomTheme" to false
+        )
+    }
+
+    private fun handleAuthenticateByName(
+        session: IHTTPSession,
+        params: Map<String, String>,
+        headers: Map<String, String> = emptyMap()
+    ): Response {
         var requestedUsername = defaultUserName
         try {
             val map = HashMap<String, String>()
@@ -1066,40 +1423,13 @@ class JellyfinBridge(
         val paramUser = getParam(params, "Username", "username")
         if (paramUser.isNotBlank()) requestedUsername = paramUser
 
-        val isoNow = getIsoTimestamp()
-        val userObj = buildUserDto(requestedUsername)
-
-        val sessionObj = mapOf(
-            "PlayState" to mapOf(
-                "CanSeek" to true,
-                "IsPaused" to false,
-                "IsMuted" to false,
-                "VolumeLevel" to 100,
-                "PositionTicks" to 0L,
-                "RepeatMode" to "RepeatNone",
-                "SubtitleStreamIndex" to -1,
-                "AudioStreamIndex" to -1
-            ),
-            "AdditionalUsers" to emptyList<String>(),
-            "RemoteEndPoint" to (session.remoteIpAddress ?: "127.0.0.1"),
-            "Id" to defaultSessionId,
-            "UserId" to defaultUserId,
-            "UserName" to requestedUsername,
-            "Client" to "Infuse",
-            "LastActivityDate" to isoNow,
-            "DeviceName" to "Client Device",
-            "DeviceId" to "nox_device_1",
-            "ApplicationVersion" to "1.0.0",
-            "IsActive" to true,
-            "SupportsMediaControl" to true,
-            "SupportsRemoteControl" to true,
-            "NowPlayingItem" to null,
-            "HasCustomTheme" to false
-        )
-
         val authResult = mapOf(
-            "User" to userObj,
-            "SessionInfo" to sessionObj,
+            "User" to buildUserDto(requestedUsername),
+            "SessionInfo" to buildSessionInfo(
+                requestedUsername,
+                session.remoteIpAddress,
+                parseClientAuthHeader(headers)
+            ),
             "AccessToken" to accessToken,
             "ServerId" to serverId
         )
@@ -1111,62 +1441,191 @@ class JellyfinBridge(
     }
 
     private fun handleGroupingOptions(): Response {
+        // SpecialViewOptionDto ids must be the library view ids themselves:
+        // Infuse follows up with GET /Items/{id} for each option during the
+        // fresh-connect validation, so a slug like "movies" here turns into
+        // /Items/movies and a 404 that aborts the whole server add.
         val options = listOf(
-            mapOf("Name" to "Movies", "Id" to "movies"),
-            mapOf("Name" to "TV Shows", "Id" to "shows")
+            mapOf("Name" to "Movies", "Id" to libMoviesHex),
+            mapOf("Name" to "TV Shows", "Id" to libSeriesHex),
+            mapOf("Name" to "Anime", "Id" to libAnimeHex)
         )
         return jsonResponse(options)
     }
 
+    /**
+     * CollectionFolder DTO for a library root, in the same shape /UserViews
+     * returns. Used for single-item reads of a view id.
+     */
+    private fun buildLibraryFolderDto(name: String, hex: String, collectionType: String): Map<String, Any?> =
+        mapOf(
+            "Name" to name,
+            "ServerId" to serverId,
+            "Id" to hex,
+            "CollectionType" to collectionType,
+            "Type" to "CollectionFolder",
+            "IsFolder" to true,
+            "CanDelete" to false,
+            "CanDownload" to false,
+            "UserData" to mapOf(
+                "PlaybackPositionTicks" to 0L,
+                "PlayCount" to 0,
+                "IsFavorite" to false,
+                "Played" to false
+            ),
+            "ImageTags" to mapOf("Primary" to hex),
+            "BackdropImageTags" to emptyList<String>()
+        )
+
+    /**
+     * VirtualFolderInfo with a complete LibraryOptions object. Library Mode
+     * clients read this during the connect flow to enumerate libraries;
+     * RefreshProgress is a double on the real server.
+     */
+    private fun buildVirtualFolder(
+        name: String,
+        location: String,
+        collectionType: String,
+        itemHex: String
+    ): Map<String, Any?> = mapOf(
+        "Name" to name,
+        "Locations" to listOf(location),
+        "CollectionType" to collectionType,
+        "LibraryOptions" to mapOf(
+            "Enabled" to true,
+            "EnablePhotos" to true,
+            "EnableInternetProviders" to false,
+            "EnableLUFSScan" to false,
+            "SaveTrickplayWithMedia" to false,
+            "AutomaticallyAddToCollection" to false,
+            "PreferNonstandardArtistsTag" to false,
+            "UseCustomTagDelimiters" to false,
+            "CustomTagDelimiters" to emptyList<String>(),
+            "DelimiterWhitelist" to emptyList<String>(),
+            "EnableRealtimeMonitor" to false,
+            "EnableChapterImageExtraction" to false,
+            "ExtractChapterImagesDuringLibraryScan" to false,
+            "EnableTrickplayImageExtraction" to false,
+            "ExtractTrickplayImagesDuringLibraryScan" to false,
+            "PathInfos" to listOf(mapOf("Path" to location, "NetworkPath" to "")),
+            "SaveLocalMetadata" to false,
+            "EnableAutomaticSeriesGrouping" to true,
+            "PreferredMetadataLanguage" to "en",
+            "MetadataCountryCode" to "US",
+            "SeasonZeroDisplayName" to "Specials",
+            "AutomaticRefreshIntervalDays" to 0,
+            "EnableEmbeddedTitles" to false,
+            "EnableEmbeddedExtrasTitles" to false,
+            "EnableEmbeddedEpisodeInfos" to false,
+            "AllowEmbeddedSubtitles" to "AllowAll",
+            "SkipSubtitlesIfEmbeddedSubtitlesPresent" to false,
+            "SkipSubtitlesIfAudioTrackMatches" to false,
+            "SubtitleDownloadLanguages" to emptyList<String>(),
+            "RequirePerfectSubtitleMatch" to false,
+            "SaveSubtitlesWithMedia" to false,
+            "SaveLyricsWithMedia" to false,
+            "DisabledSubtitleFetchers" to emptyList<String>(),
+            "SubtitleFetcherOrder" to emptyList<String>(),
+            "DisabledMediaSegmentProviders" to emptyList<String>(),
+            "MediaSegmentProviderOrder" to emptyList<String>(),
+            "LocalMetadataReaderOrder" to emptyList<String>(),
+            "DisabledLocalMetadataReaders" to emptyList<String>(),
+            "MetadataSavers" to emptyList<String>(),
+            "TypeOptions" to emptyList<String>(),
+            "DisabledLyricFetchers" to emptyList<String>(),
+            "LyricFetcherOrder" to emptyList<String>()
+        ),
+        "ItemId" to itemHex,
+        "PrimaryImageItemId" to itemHex,
+        "RefreshProgress" to 0.0,
+        "RefreshStatus" to "Idle"
+    )
+
     private fun handleVirtualFolders(isInfuse: Boolean = false): Response {
         val folders = mutableListOf(
-            mapOf(
-                "Name" to "Movies",
-                "Locations" to listOf("/media/movies"),
-                "CollectionType" to "movies",
-                "ItemId" to libMoviesHex,
-                "Guid" to libMoviesHex,
-                "RefreshProgress" to 0,
-                "RefreshStatus" to "Idle"
-            ),
-            mapOf(
-                "Name" to "TV Shows",
-                "Locations" to listOf("/media/tvshows"),
-                "CollectionType" to "tvshows",
-                "ItemId" to libSeriesHex,
-                "Guid" to libSeriesHex,
-                "RefreshProgress" to 0,
-                "RefreshStatus" to "Idle"
-            ),
-            mapOf(
-                "Name" to "Anime",
-                "Locations" to listOf("/media/anime"),
-                "CollectionType" to "tvshows",
-                "ItemId" to libAnimeHex,
-                "Guid" to libAnimeHex,
-                "RefreshProgress" to 0,
-                "RefreshStatus" to "Idle"
-            )
+            buildVirtualFolder("Movies", "/media/movies", "movies", libMoviesHex),
+            buildVirtualFolder("TV Shows", "/media/tvshows", "tvshows", libSeriesHex),
+            buildVirtualFolder("Anime", "/media/anime", "tvshows", libAnimeHex)
         )
         if (isInfuse) {
             val customCats = catalogRepo.getCatalogs().filter { !it.isHidden }
             for (cat in customCats) {
                 val catHex = toHexId("cat_${cat.id}")
                 val colType = if (cat.filter.mediaType == "series") "tvshows" else "movies"
-                folders.add(
-                    mapOf(
-                        "Name" to cat.name,
-                        "Locations" to listOf("/media/${cat.name}"),
-                        "CollectionType" to colType,
-                        "ItemId" to catHex,
-                        "Guid" to catHex,
-                        "RefreshProgress" to 0,
-                        "RefreshStatus" to "Idle"
-                    )
-                )
+                folders.add(buildVirtualFolder(cat.name, "/media/${cat.name}", colType, catHex))
             }
         }
         return jsonResponse(folders)
+    }
+
+    /**
+     * Localization endpoints return typed lists on the real server; an empty
+     * list is valid, but provide the common entries so clients that build
+     * pickers from them during connect do not see a broken server.
+     */
+    private fun handleLocalization(lowerUri: String): Response {
+        return when {
+            lowerUri.endsWith("/cultures") -> jsonResponse(
+                listOf(
+                    mapOf(
+                        "Name" to "en-US",
+                        "DisplayName" to "English (United States)",
+                        "TwoLetterISOLanguageName" to "en",
+                        "ThreeLetterISOLanguageName" to "eng",
+                        "ThreeLetterISOLanguageNames" to listOf("eng")
+                    ),
+                    mapOf(
+                        "Name" to "hi-IN",
+                        "DisplayName" to "Hindi (India)",
+                        "TwoLetterISOLanguageName" to "hi",
+                        "ThreeLetterISOLanguageName" to "hin",
+                        "ThreeLetterISOLanguageNames" to listOf("hin")
+                    )
+                )
+            )
+            lowerUri.endsWith("/countries") -> jsonResponse(
+                listOf(
+                    mapOf(
+                        "Name" to "US",
+                        "DisplayName" to "United States",
+                        "TwoLetterISORegionName" to "US",
+                        "ThreeLetterISORegionName" to "USA"
+                    ),
+                    mapOf(
+                        "Name" to "IN",
+                        "DisplayName" to "India",
+                        "TwoLetterISORegionName" to "IN",
+                        "ThreeLetterISORegionName" to "IND"
+                    )
+                )
+            )
+            lowerUri.endsWith("/parentalratings") -> jsonResponse(
+                listOf(
+                    mapOf(
+                        "Name" to "TV-Y",
+                        "Value" to 0,
+                        "RatingScore" to mapOf("Score" to 0, "SubScore" to 0)
+                    ),
+                    mapOf(
+                        "Name" to "TV-PG",
+                        "Value" to 7,
+                        "RatingScore" to mapOf("Score" to 7, "SubScore" to 0)
+                    ),
+                    mapOf(
+                        "Name" to "TV-MA",
+                        "Value" to 14,
+                        "RatingScore" to mapOf("Score" to 14, "SubScore" to 0)
+                    )
+                )
+            )
+            else -> jsonResponse(
+                // /Localization/Options
+                listOf(
+                    mapOf("Name" to "en-US", "Value" to "en-US"),
+                    mapOf("Name" to "hi-IN", "Value" to "hi-IN")
+                )
+            )
+        }
     }
 
     private fun handleViews(isInfuse: Boolean = false): Response {
@@ -1301,11 +1760,11 @@ class JellyfinBridge(
 
         var allMedia = tgClient.getAllMedia().filter { !it.isHidden }
 
-        val isMoviesView = cleanParentId == libMoviesHex || rawParentId == "lib_movies" ||
+        val isMoviesView = cleanParentId == libMoviesHex || rawParentId == "lib_movies" || cleanParentId == "movies" ||
                 (includeItemTypes.contains("movie") && !includeItemTypes.contains("series") && !includeItemTypes.contains("episode"))
-        val isSeriesView = cleanParentId == libSeriesHex || rawParentId == "lib_series" ||
+        val isSeriesView = cleanParentId == libSeriesHex || rawParentId == "lib_series" || cleanParentId == "shows" || cleanParentId == "tvshows" ||
                 (includeItemTypes.contains("series") && !includeItemTypes.contains("movie"))
-        val isAnimeView = cleanParentId == libAnimeHex || rawParentId == "lib_anime"
+        val isAnimeView = cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime"
 
         val latestItems: List<Map<String, Any?>> = when {
             isMoviesView -> {
@@ -1521,7 +1980,7 @@ class JellyfinBridge(
             }
 
             // 1. LOCKED MOVIE PIPELINE: Movies Folder / View (Deduplicated multi-versions)
-            cleanParentId == libMoviesHex || rawParentId == "lib_movies" ||
+            cleanParentId == libMoviesHex || rawParentId == "lib_movies" || cleanParentId == "movies" ||
                     (cleanParentId.isBlank() && isMovieQuery && !isSeriesQuery && !isEpisodeQuery) -> {
                 val movies = allMedia.filter { isMovie(it) }.distinctBy { getMovieKey(it) }
                 val total = movies.size
@@ -1563,7 +2022,7 @@ class JellyfinBridge(
                         } else emptyList()
                     }
                     // Anime Library Sync
-                    cleanParentId == libAnimeHex || rawParentId == "lib_anime" -> {
+                    cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime" -> {
                         showsByHex.values.filter { it.isAnime }.flatMap { show ->
                             show.allEpisodes.map { ep ->
                                 val s = show.seasons[ep.season ?: 1] ?: show.seasons.values.first()
@@ -1592,7 +2051,7 @@ class JellyfinBridge(
                 if (targetSeries.isNotBlank() && targetSeries != libSeriesHex && targetSeries != libAnimeHex) {
                     return handleShowSeasons(targetSeries, localIp, port, isInfuse)
                 }
-                val shows = if (cleanParentId == libAnimeHex || rawParentId == "lib_anime") {
+                val shows = if (cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime") {
                     showsByHex.values.filter { it.isAnime }
                 } else {
                     showsByHex.values.filter { !it.isAnime }
@@ -1620,7 +2079,7 @@ class JellyfinBridge(
             }
 
             // 5. TV Shows Folder / View (Returns Series overview cards)
-            cleanParentId == libSeriesHex || rawParentId == "lib_series" ||
+            cleanParentId == libSeriesHex || rawParentId == "lib_series" || cleanParentId == "shows" || cleanParentId == "tvshows" ||
                     (cleanParentId.isBlank() && isSeriesQuery && !isMovieQuery) -> {
                 val shows = showsByHex.values.filter { !it.isAnime }
                 val total = shows.size
@@ -1629,7 +2088,7 @@ class JellyfinBridge(
             }
 
             // 6. Anime Folder / View
-            cleanParentId == libAnimeHex || rawParentId == "lib_anime" -> {
+            cleanParentId == libAnimeHex || rawParentId == "lib_anime" || cleanParentId == "anime" -> {
                 val shows = showsByHex.values.filter { it.isAnime }
                 val total = shows.size
                 val paged = shows.drop(startIndex).take(limit).map { buildSeriesDto(it, localIp, port, isInfuse) }
@@ -1749,45 +2208,24 @@ class JellyfinBridge(
 
     private fun handleGetSingleItem(itemId: String, localIp: String, port: Int, isInfuse: Boolean = false): Response {
         val cleanId = itemId.replace("-", "").lowercase().trim()
-        val rawId = fromHexId(cleanId)
 
-        // 1. Library Root Folders
-        if (rawId == "lib_movies" || cleanId == libMoviesHex) {
-            return jsonResponse(
-                mapOf(
-                    "Name" to "Movies",
-                    "ServerId" to serverId,
-                    "Id" to libMoviesHex,
-                    "Type" to "CollectionFolder",
-                    "IsFolder" to true,
-                    "ImageTags" to mapOf("Primary" to libMoviesHex)
-                )
-            )
+        // 1. Library Root Folders. The slug aliases ("movies", "shows",
+        // "tvshows", "anime") are checked before fromHexId() on purpose:
+        // Infuse requests /Items/movies during fresh-connect validation
+        // (it echoes the grouping-option id), and fromHexId() would build
+        // the whole TV index first, which took ~19s on a cold server and
+        // still ended in a 404 that aborted the server add.
+        if (cleanId == "movies" || cleanId == "lib_movies" || cleanId == libMoviesHex) {
+            return jsonResponse(buildLibraryFolderDto("Movies", libMoviesHex, "movies"))
         }
-        if (rawId == "lib_series" || cleanId == libSeriesHex) {
-            return jsonResponse(
-                mapOf(
-                    "Name" to "TV Shows",
-                    "ServerId" to serverId,
-                    "Id" to libSeriesHex,
-                    "Type" to "CollectionFolder",
-                    "IsFolder" to true,
-                    "ImageTags" to mapOf("Primary" to libSeriesHex)
-                )
-            )
+        if (cleanId == "shows" || cleanId == "tvshows" || cleanId == "lib_series" || cleanId == libSeriesHex) {
+            return jsonResponse(buildLibraryFolderDto("TV Shows", libSeriesHex, "tvshows"))
         }
-        if (rawId == "lib_anime" || cleanId == libAnimeHex) {
-            return jsonResponse(
-                mapOf(
-                    "Name" to "Anime",
-                    "ServerId" to serverId,
-                    "Id" to libAnimeHex,
-                    "Type" to "CollectionFolder",
-                    "IsFolder" to true,
-                    "ImageTags" to mapOf("Primary" to libAnimeHex)
-                )
-            )
+        if (cleanId == "anime" || cleanId == "lib_anime" || cleanId == libAnimeHex) {
+            return jsonResponse(buildLibraryFolderDto("Anime", libAnimeHex, "tvshows"))
         }
+
+        val rawId = fromHexId(cleanId)
 
         val singleCat = catalogRepo.getCatalogs().find { toHexId("cat_${it.id}") == cleanId || "cat_${it.id}" == rawId || it.id == cleanId }
         if (singleCat != null) {
@@ -2234,6 +2672,138 @@ class JellyfinBridge(
         resp.addHeader("Location", targetUrl)
         resp.addHeader("Cache-Control", "public, max-age=86400, immutable")
         return resp
+    }
+
+
+    /**
+     * Native InfuseSync checkpoint protocol (firecore/InfuseSync v1.5.3 API
+     * surface), so Library Mode clients get incremental sync from the bridge
+     * itself instead of a 404 that forces a full crawl — or worse, a
+     * text/plain body where the client expects JSON.
+     *
+     * Stateless by design: any checkpoint id is accepted and every sync
+     * reports the full library as updated. That is correct for a fresh
+     * connect and safe (just not incremental) for later syncs.
+     */
+    private fun handleInfuseSync(
+        cleanUri: String,
+        lowerUri: String,
+        method: Method,
+        params: Map<String, String>,
+        localIp: String,
+        port: Int,
+        isInfuse: Boolean
+    ): Response {
+        val startIndex = getParam(params, "startIndex", "StartIndex").toIntOrNull() ?: 0
+        val limit = getParam(params, "limit", "Limit").toIntOrNull() ?: Int.MAX_VALUE
+        val includeTypes = getParam(params, "includeItemTypes", "IncludeItemTypes")
+            .split(",").map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+
+        fun wants(type: String) = includeTypes.isEmpty() || includeTypes.contains(type)
+
+        return when {
+            // POST /InfuseSync/Checkpoint?deviceId=&userId=
+            lowerUri == "/infusesync/checkpoint" -> {
+                jsonResponse(mapOf("Id" to toMd5Hex("infusesync-checkpoint-$defaultUserId")))
+            }
+            // POST /InfuseSync/Checkpoint/{id}/StartSync -> SyncStats
+            lowerUri.endsWith("/startsync") -> {
+                ensureTvIndex()
+                val all = tgClient.getAllMedia().filter { !it.isHidden }
+                val movies = all.count { isMovie(it) }
+                val episodes = all.count { isSeries(it) || isAnime(it) }
+                jsonResponse(
+                    mapOf(
+                        "UpdatedFolders" to 0,
+                        "RemovedFolders" to 0,
+                        "UpdatedBoxSets" to 0,
+                        "RemovedBoxSets" to 0,
+                        "UpdatedPlaylists" to 0,
+                        "RemovedPlaylists" to 0,
+                        "UpdatedTvShows" to showsByHex.size,
+                        "RemovedTvShows" to 0,
+                        "UpdatedSeasons" to seasonsByHex.size,
+                        "RemovedSeasons" to 0,
+                        "UpdatedVideos" to (movies + episodes),
+                        "RemovedVideos" to 0,
+                        "UpdatedCollectionFolders" to 3,
+                        "UpdatedUserData" to 0
+                    )
+                )
+            }
+            // GET /InfuseSync/Checkpoint/{id}/UpdatedItems
+            lowerUri.endsWith("/updateditems") -> {
+                ensureTvIndex()
+                val items = mutableListOf<Map<String, Any?>>()
+                if (wants("movie")) {
+                    tgClient.getAllMedia().filter { !it.isHidden && isMovie(it) }
+                        .forEach { items.add(toJellyfinItem(it, localIp, port, isInfuse = isInfuse)) }
+                }
+                if (wants("series")) {
+                    showsByHex.values.forEach { items.add(buildSeriesDto(it, localIp, port, isInfuse)) }
+                }
+                if (wants("season")) {
+                    seasonsByHex.values.forEach { items.add(buildSeasonDto(it, localIp, port, isInfuse)) }
+                }
+                if (wants("episode")) {
+                    for (show in showsByHex.values) {
+                        for (season in show.seasons.values) {
+                            season.episodes.forEach {
+                                items.add(
+                                    buildEpisodeDto(
+                                        it, show, season, localIp, port,
+                                        includeMediaSources = false, isInfuse = isInfuse
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                val total = items.size
+                val page = items.drop(startIndex).take(limit)
+                jsonResponse(
+                    mapOf(
+                        "Items" to page,
+                        "TotalRecordCount" to total,
+                        "StartIndex" to startIndex
+                    )
+                )
+            }
+            // GET /InfuseSync/Checkpoint/{id}/RemovedItems
+            lowerUri.endsWith("/removeditems") -> {
+                jsonResponse(
+                    mapOf(
+                        "Items" to emptyList<Any>(),
+                        "TotalRecordCount" to 0,
+                        "StartIndex" to startIndex
+                    )
+                )
+            }
+            // GET /InfuseSync/Checkpoint/{id}/UserData
+            lowerUri.endsWith("/userdata") -> {
+                jsonResponse(
+                    mapOf(
+                        "Items" to emptyList<Any>(),
+                        "TotalRecordCount" to 0,
+                        "StartIndex" to startIndex
+                    )
+                )
+            }
+            // GET /InfuseSync/UserFolders/{userId} -> List<VirtualFolderInfo>
+            lowerUri.startsWith("/infusesync/userfolders") -> {
+                handleVirtualFolders(isInfuse)
+            }
+            else -> {
+                jsonResponse(
+                    mapOf(
+                        "type" to "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+                        "title" to "Not Found",
+                        "status" to 404
+                    ),
+                    Response.Status.NOT_FOUND
+                )
+            }
+        }
     }
 
     private fun handleDisplayPreferences(): Response {

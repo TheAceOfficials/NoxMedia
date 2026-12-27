@@ -68,6 +68,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: 'All Updates Overview', link: '/updates/' },
+            { text: 'v1.5 - Streaming & Infuse', link: '/updates/v1-5' },
             { text: 'v1.4.325 - Infuse Shelves', link: '/updates/v1-4-325' },
             { text: 'v1.4.320 - AI Catalogs', link: '/updates/v1-4-320' },
             { text: 'v1.4.318 - Runtime Precision', link: '/updates/v1-4-318' }

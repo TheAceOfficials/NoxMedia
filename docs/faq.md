@@ -22,9 +22,13 @@ Find answers to common questions regarding NoxMedia setup, streaming protocols, 
 
 ---
 
-### Why does Infuse show an indexing error in Library Mode?
-In Infuse Settings -> **Library**, do not enable full background library indexing on the NoxMedia share.
-Because Telegram channels often contain thousands of files, Infuse's recursive library crawler can exceed local network timeouts. Instead, browse through **Files -> NoxMedia** (**Direct Mode**), which streams folder structures on-demand with zero-latency caching.
+### Should I use Library Mode in Infuse?
+**Yes — Library Mode ON is recommended for the better experience.** The NoxMedia bridge supports Infuse Library Mode and InfuseSync natively, so library sync is incremental and fast. If you added the server with an older NoxMedia version and hit a connect error, update NoxMedia, remove the saved server in Infuse, and add it again with Library Mode ON.
+
+---
+
+### Playback buffers on high-bitrate files. What can I tune?
+Open **Settings** in NoxMedia and raise the **Sessions** value (default 6, up to 8). More parallel Telegram sessions increase sustained streaming throughput; the change applies to new streams without a restart. On slower connections or low-end host devices, a lower value (3-4) can be steadier. A larger **Buffer MB** also helps absorb short network dips.
 
 ---
 

@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 import traceback
 import re
@@ -111,9 +112,9 @@ def _format_auth_error(e: Exception) -> str:
     if "AUTH_KEY_UNREGISTERED" in msg or "SESSION_REVOKED" in msg:
         return "Session expired. Please request a new code."
     if "FLOOD_WAIT" in msg:
-        m = re.search(r'(\d+)', msg)
-        sec = m.group(1) if m else "some"
-        return f"Too many attempts. Please wait {sec} seconds."
+        # e.value holds the real wait; regex on the message picks up the 420 error code
+        sec = getattr(e, "value", None)
+        return f"Too many attempts. Please wait {sec if isinstance(sec, int) and sec > 0 else 'some'} seconds."
     # Strip raw MTProto noise: 'Telegram says: [400 Bad Request] - [400 ...]'
     clean = re.sub(r'Telegram says: \[\d+ [^\]]+\] - \[\d+ ([^\]]+)\]', r'\1', msg)
     clean = re.sub(r'\(caused by "[^"]+"\)', '', clean).strip()
@@ -131,37 +132,138 @@ _auth_state = {
 
 # Active streaming sessions and cache
 _active_streams: Dict[str, Any] = {}
-_file_id_cache: Dict[Tuple[int, int], FileId] = {}
+# Bounded LRU: library scans insert thousands of entries and each resolve adds
+# peer-alias keys; unbounded growth + stale file_references were the cost.
+_FILE_ID_CACHE_MAX_ENTRIES = 1024
+_file_id_cache: OrderedDict[Tuple[int, int], FileId] = OrderedDict()
+
+def _file_id_cache_get(key: Tuple[int, int]) -> Optional[FileId]:
+    obj = _file_id_cache.get(key)
+    if obj is not None:
+        _file_id_cache.move_to_end(key)
+    return obj
+
+def _file_id_cache_put(key: Tuple[int, int], obj: FileId):
+    _file_id_cache[key] = obj
+    _file_id_cache.move_to_end(key)
+    while len(_file_id_cache) > _FILE_ID_CACHE_MAX_ENTRIES:
+        _file_id_cache.popitem(last=False)
+
+def _file_id_cache_pop_message(msg_id: int):
+    # Drop every peer-alias key for this message so a stale file_reference
+    # cannot come back via a different peer form. Same msg_id in another
+    # channel is only a cache miss, never a correctness issue.
+    for k in [k for k in _file_id_cache if k[1] == msg_id]:
+        _file_id_cache.pop(k, None)
 _media_sessions: Dict[Tuple[int, int], Session] = {}
 _dc_auth_keys: Dict[int, bytes] = {}
 _media_session_lock = asyncio.Lock()
-_dc_semaphores: Dict[int, asyncio.Semaphore] = {}
 
 # System architecture detection (32-bit vs 64-bit)
 IS_32BIT: bool = (sys.maxsize <= 2**31 - 1)
 
-# Multi-Session MTProto Connection Pool (3 distinct TCP sockets per DC for high-throughput streaming without single-socket head-of-line blocking)
-_POOL_SIZE_32BIT = 3
-_POOL_SIZE_64BIT = 3
+# Multi-Session MTProto Connection Pool: N distinct TCP sockets per DC.
+# Measured 27 Dec 2026 on a low-end device: each session sustains only
+# ~0.49 MiB/s, so the old 3 sessions capped throughput at ~12 Mbps —
+# below a 15.41 Mbps file's bitrate, draining the player buffer. The
+# session count is user-configurable (default 6, range 3-8); sessions
+# are created lazily on first use per index, so raising the count does
+# not slow startup. The pool holds one extra token beyond the worker
+# count so a hedged head-chunk fetch (Phase 2) never waits for a slot
+# while all workers are busy.
+_STREAM_SESSION_COUNT_DEFAULT = 6
+_STREAM_SESSION_COUNT_MIN = 3
+_STREAM_SESSION_COUNT_MAX = 8
+_stream_session_count: int = _STREAM_SESSION_COUNT_DEFAULT
+# Abandoned-stream kill, deliberately separate from pause protection:
+# a stream that delivered almost nothing, filled its buffer window and
+# then stopped being read is an orphan left behind by a sequential
+# range player, not a paused movie. Measured 27 Dec 2026: range-0
+# streams delivered 1 MiB and sat queue-full prefetching against the
+# pool while real playback starved. A genuinely paused playback
+# stream (more delivered) keeps the 10-minute protection below.
+_ABANDONED_MAX_DELIVERED_BYTES = 2 * 1024 * 1024
+_ABANDONED_IDLE_SEC = 5.0
+_ABANDONED_MIN_AGE_SEC = 8.0
 _dc_session_pools: Dict[int, asyncio.Queue] = {}
+_dc_pool_token_counts: Dict[int, int] = {}
+_dc_pool_next_idx: Dict[int, int] = {}
 _pool_init_lock = asyncio.Lock()
 
-async def _get_dc_pool(dc_id: int) -> asyncio.Queue:
-    if dc_id not in _dc_session_pools:
-        async with _pool_init_lock:
-            if dc_id not in _dc_session_pools:
-                q = asyncio.Queue()
-                pool_size = _POOL_SIZE_32BIT if IS_32BIT else _POOL_SIZE_64BIT
-                for idx in range(pool_size):
-                    q.put_nowait(idx)
-                _dc_session_pools[dc_id] = q
-    return _dc_session_pools[dc_id]
+def _desired_pool_tokens() -> int:
+    # Workers + 1 dedicated hedge slot.
+    return _stream_session_count + 1
 
-def _get_dc_semaphore(dc_id: int) -> asyncio.Semaphore:
-    if dc_id not in _dc_semaphores:
-        # Strictly maintain 64-bit Build 254 baseline (2 concurrent RPCs per DC)
-        _dc_semaphores[dc_id] = asyncio.Semaphore(2)
-    return _dc_semaphores[dc_id]
+async def _get_dc_pool(dc_id: int) -> asyncio.Queue:
+    async with _pool_init_lock:
+        q = _dc_session_pools.get(dc_id)
+        if q is None:
+            q = asyncio.Queue()
+            _dc_session_pools[dc_id] = q
+            _dc_pool_token_counts[dc_id] = 0
+            _dc_pool_next_idx[dc_id] = 0
+        # Grow lazily if the configured session count was raised. Fresh
+        # indexes are used so a token can never duplicate an in-flight one.
+        while _dc_pool_token_counts[dc_id] < _desired_pool_tokens():
+            q.put_nowait(_dc_pool_next_idx[dc_id])
+            _dc_pool_next_idx[dc_id] += 1
+            _dc_pool_token_counts[dc_id] += 1
+    return q
+
+def _pool_release(dc_id: int, pool: asyncio.Queue, session_idx: int):
+    # Shrink lazily: if the configured count was lowered, excess tokens
+    # are dropped as they return instead of going back into the pool.
+    if _dc_pool_token_counts.get(dc_id, 0) > _desired_pool_tokens():
+        _dc_pool_token_counts[dc_id] -= 1
+        return
+    pool.put_nowait(session_idx)
+
+# NOTE: per-DC concurrency is capped by the session pool tokens above
+# (session count + 1 hedge slot concurrent GetFile per DC).
+
+# Global fetch budget across all streams and DCs. Pool tokens cap each
+# DC, but several pipelines (or files on different DCs) could still run
+# far more concurrent GetFile calls than the configured session count.
+# Measured 27 Dec 2026: orphan pipelines duplicated 40 of 173 chunk
+# fetches. Every network fetch now takes a global slot first
+# (sessions + 1, so the hedge slot is included), then a pool token.
+_global_fetch_inflight: int = 0
+_global_fetch_waiters: deque = deque()
+
+async def _acquire_global_fetch_budget():
+    global _global_fetch_inflight
+    if _global_fetch_inflight < _desired_pool_tokens() and not _global_fetch_waiters:
+        _global_fetch_inflight += 1
+        return
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    _global_fetch_waiters.append(fut)
+    t_wait = time.time()
+    try:
+        await fut
+    except asyncio.CancelledError:
+        try:
+            _global_fetch_waiters.remove(fut)
+        except ValueError:
+            pass
+        if fut.done() and not fut.cancelled():
+            # Slot was transferred to us but we were cancelled before
+            # resuming: hand it on instead of leaking it.
+            _release_global_fetch_budget()
+        raise
+    wait_ms = int((time.time() - t_wait) * 1000)
+    if wait_ms > 2000:
+        _log_stream(f"GLOBAL BUDGET WAIT: waited {wait_ms}ms for a fetch slot (inflight={_global_fetch_inflight}/{_desired_pool_tokens()})", "W")
+
+def _release_global_fetch_budget():
+    global _global_fetch_inflight
+    while _global_fetch_waiters:
+        fut = _global_fetch_waiters.popleft()
+        if not fut.done():
+            # Transfer the slot directly; inflight count is unchanged.
+            fut.set_result(None)
+            return
+    _global_fetch_inflight = max(0, _global_fetch_inflight - 1)
 _channel_peer_lock = asyncio.Lock()
 _resolved_channels: Dict[int, int] = {}
 _file_id_lock = asyncio.Lock()
@@ -172,7 +274,9 @@ _pending_file_resolutions: Dict[Tuple[int, int], asyncio.Task] = {}
 _CHUNK_CACHE_MAX_ENTRIES = 6 if IS_32BIT else 48
 _chunk_cache: OrderedDict[Tuple[int, int, int], bytes] = OrderedDict()
 _fetch_dedup_lock = asyncio.Lock()
-_pending_fetches: Dict[Tuple[int, int, int], asyncio.Task] = {}
+# key -> [task, waiter_count]. Waiter-refcounted so one stream closing/seeking
+# cannot cancel a chunk fetch another stream is still waiting on.
+_pending_fetches: Dict[Tuple[int, int, int], list] = {}
 
 # Persistent On-Disk Chunk Cache & Buffer Pipeline Config
 _disk_cache_dir: Optional[str] = None
@@ -198,11 +302,18 @@ def _log_stream(msg: str, level: str = "I"):
         except Exception:
             pass
 
-def configure_cache(cache_dir: str, max_disk_mb: int, buffer_mb: int):
-    global _disk_cache_dir, _disk_cache_max_mb, _buffer_pipeline_mb
+def configure_cache(cache_dir: str, max_disk_mb: int, buffer_mb: int, session_count: int = _STREAM_SESSION_COUNT_DEFAULT):
+    global _disk_cache_dir, _disk_cache_max_mb, _buffer_pipeline_mb, _stream_session_count
     _disk_cache_dir = cache_dir
     _disk_cache_max_mb = int(max_disk_mb)
     _buffer_pipeline_mb = max(2, int(buffer_mb))
+    try:
+        new_count = max(_STREAM_SESSION_COUNT_MIN, min(_STREAM_SESSION_COUNT_MAX, int(session_count)))
+    except Exception:
+        new_count = _STREAM_SESSION_COUNT_DEFAULT
+    if new_count != _stream_session_count:
+        _log_stream(f"Stream session count {_stream_session_count} -> {new_count} (applies to new streams; pool resizes lazily)")
+        _stream_session_count = new_count
     if _disk_cache_dir and not os.path.exists(_disk_cache_dir):
         try:
             os.makedirs(_disk_cache_dir, exist_ok=True)
@@ -227,14 +338,45 @@ def _save_chunk_to_disk_sync(chat_id: int, msg_id: int, fetch_off: int, limit: i
     except Exception as e:
         print(f"[DiskCache] Write error: {e}", flush=True)
 
+# Dedicated bounded executor for disk-cache writes: the default executor is
+# unbounded, so slow storage queued unlimited 1MiB write jobs. Cache writes
+# are best-effort — when the queue is full the write is dropped, streaming
+# never blocks on cache.
+_disk_write_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="DiskCacheWrite")
+_DISK_WRITE_QUEUE_MAX = 16
+_disk_write_pending = 0
+_disk_write_pending_keys = set()
+_disk_write_lock = threading.Lock()
+
 def _save_chunk_to_disk(chat_id: int, msg_id: int, fetch_off: int, limit: int, data: bytes):
+    global _disk_write_pending
     if not _disk_cache_dir or _disk_cache_max_mb <= 0:
         return
+    write_key = (chat_id, msg_id, fetch_off, limit)
+    with _disk_write_lock:
+        # Duplicate pipelines/hedges must not queue duplicate writes of
+        # the same chunk and crowd out unique chunks (dropped writes
+        # later become duplicate network fetches after RAM eviction).
+        if write_key in _disk_write_pending_keys:
+            return
+        if _disk_write_pending >= _DISK_WRITE_QUEUE_MAX:
+            return
+        _disk_write_pending += 1
+        _disk_write_pending_keys.add(write_key)
+    def _job():
+        global _disk_write_pending
+        try:
+            _save_chunk_to_disk_sync(chat_id, msg_id, fetch_off, limit, data)
+        finally:
+            with _disk_write_lock:
+                _disk_write_pending -= 1
+                _disk_write_pending_keys.discard(write_key)
     try:
-        loop = _ensure_event_loop()
-        loop.run_in_executor(None, _save_chunk_to_disk_sync, chat_id, msg_id, fetch_off, limit, data)
+        _disk_write_executor.submit(_job)
     except Exception:
-        pass
+        with _disk_write_lock:
+            _disk_write_pending -= 1
+            _disk_write_pending_keys.discard(write_key)
 
 def _prune_disk_cache():
     try:
@@ -812,7 +954,7 @@ def sync_channel_media(api_id: int, api_hash: str, session_str: str, channel_id:
                 continue
 
             try:
-                _file_id_cache[(chat_id, msg.id)] = FileId.decode(media.file_id)
+                _file_id_cache_put((chat_id, msg.id), FileId.decode(media.file_id))
             except Exception:
                 pass
 
@@ -963,7 +1105,7 @@ def scan_channel_batch(api_id: int, api_hash: str, session_str: str, channel_id:
                     continue
 
                 try:
-                    _file_id_cache[(chat_id, msg.id)] = FileId.decode(media.file_id)
+                    _file_id_cache_put((chat_id, msg.id), FileId.decode(media.file_id))
                 except Exception:
                     pass
 
@@ -1293,8 +1435,9 @@ async def _reset_all_media_sessions():
             print(f"[ResetAllMediaSessions] Notice: {ex}", flush=True)
 
     async with _fetch_dedup_lock:
-        for k, t in list(_pending_fetches.items()):
+        for k, entry in list(_pending_fetches.items()):
             _pending_fetches.pop(k, None)
+            t = entry[0]
             if t and not t.done():
                 t.cancel()
 
@@ -1307,8 +1450,9 @@ def reset_media_sessions():
     """
     async def _cleanup_dangling():
         async with _fetch_dedup_lock:
-            for k, t in list(_pending_fetches.items()):
+            for k, entry in list(_pending_fetches.items()):
                 _pending_fetches.pop(k, None)
+                t = entry[0]
                 if t and not t.done():
                     t.cancel()
     try:
@@ -1334,12 +1478,12 @@ def _get_location_from_file_id(file_id_obj: FileId):
 
 async def _resolve_file_id(client: Client, chat_id: int, msg_id: int) -> Optional[FileId]:
     key = (chat_id, msg_id)
-    cached = _file_id_cache.get(key)
+    cached = _file_id_cache_get(key)
     if cached:
         return cached
 
     async with _file_id_lock:
-        cached = _file_id_cache.get(key)
+        cached = _file_id_cache_get(key)
         if cached:
             return cached
         task = _pending_file_resolutions.get(key)
@@ -1406,21 +1550,25 @@ async def _do_resolve_file_id(client: Client, chat_id: int, msg_id: int, key: Tu
 
     try:
         file_id_obj = FileId.decode(media.file_id)
-        _file_id_cache[key] = file_id_obj
+        _file_id_cache_put(key, file_id_obj)
         for peer in set(target_peers) | {resolved_chat_id}:
-            _file_id_cache[(peer, msg_id)] = file_id_obj
+            _file_id_cache_put((peer, msg_id), file_id_obj)
         return file_id_obj
     except Exception as e:
         print(f"Error decoding file_id for {chat_id}:{msg_id}: {e}", flush=True)
         return None
 
-async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_obj: FileId, offset: int, limit: int) -> Optional[bytes]:
+async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_obj: FileId, offset: int, limit: int, expected_len: Optional[int] = None) -> Optional[bytes]:
     location = _get_location_from_file_id(file_id_obj)
     dc_id = file_id_obj.dc_id
 
     # Multi-Session Socket Striping via Dynamic Connection Pool (3 distinct TCP sockets per DC)
     pool = await _get_dc_pool(dc_id)
+    t_pool_wait = time.time()
     session_idx = await pool.get()
+    pool_wait_ms = int((time.time() - t_pool_wait) * 1000)
+    if pool_wait_ms > 2000:
+        _log_stream(f"POOL WAIT: Chunk[off={offset // (1024*1024)}MB] waited {pool_wait_ms}ms for a DC{dc_id} pool slot", "W")
     try:
         tries = 0
         while tries < 3:
@@ -1471,9 +1619,20 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
                 else:
                     chunk_bytes = getattr(r, "bytes", None)
 
+                if chunk_bytes is not None and expected_len is not None and len(chunk_bytes) < expected_len:
+                    # Short/truncated chunk: never treat as success (it would be
+                    # cached and poison every replay). Retry within fetch tries.
+                    # Legit last-chunk short returns are safe: expected_len already
+                    # accounts for the remaining part size.
+                    _log_stream(f"SHORT CHUNK: Chunk[off={offset // (1024*1024)}MB] got {len(chunk_bytes)}/{expected_len} bytes from DC{dc_id} s{session_idx} (try {tries + 1}/3), retrying", "W")
+                    tries += 1
+                    await asyncio.sleep(0.2)
+                    continue
                 if chunk_bytes is not None:
+                    if expected_len is not None and len(chunk_bytes) > expected_len:
+                        chunk_bytes = chunk_bytes[:expected_len]
                     speed_mb = (len(chunk_bytes) / (1024 * 1024)) / max(0.001, (elapsed_ms / 1000.0))
-                    _log_stream(f"Chunk[off={offset // (1024*1024)}MB]: fetched {len(chunk_bytes)//1024}KB in {elapsed_ms}ms from DC{dc_id} s{session_idx} ({speed_mb:.1f} MB/s)", "I")
+                    _log_stream(f"Chunk[off={offset // (1024*1024)}MB]: fetched {len(chunk_bytes)//1024}KB in {elapsed_ms}ms from DC{dc_id} s{session_idx} ({speed_mb:.1f} MB/s) cache=net len={len(chunk_bytes)}/{limit} tries={tries + 1} pool_wait={pool_wait_ms}ms", "I")
                     return chunk_bytes
                 return None
             except asyncio.CancelledError:
@@ -1490,14 +1649,16 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
             except Exception as e:
                 err_str = str(e)
                 if "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
-                    _file_id_cache.pop((chat_id, msg_id), None)
+                    _file_id_cache_pop_message(msg_id)
                     refreshed = await _resolve_file_id(client, chat_id, msg_id)
                     if refreshed:
                         file_id_obj = refreshed
                         location = _get_location_from_file_id(refreshed)
                 elif "FloodWait" in type(e).__name__ or "flood" in err_str.lower():
-                    m = re.search(r'(\d+)', err_str)
-                    w = int(m.group(1)) if m else 3
+                    # e.value is the real wait seconds; regex on the message matched the
+                    # 420 error code, sleeping a pool slot for 420s on every flood.
+                    raw_w = getattr(e, "value", None)
+                    w = min(raw_w, 60) if isinstance(raw_w, int) and raw_w > 0 else 3
                     _log_stream(f"⚠️ FLOOD WAIT: Sleeping {w}s on DC{dc_id} s{session_idx}", "W")
                     await asyncio.sleep(w + 0.5)
                 elif any(x in err_str for x in ["AuthKey", "SessionRevoked", "ConnectionReset", "BrokenPipe", "Bad file descriptor", "OSError"]):
@@ -1507,14 +1668,19 @@ async def _fetch_chunk_bytes(client: Client, chat_id: int, msg_id: int, file_id_
                 await asyncio.sleep(0.2)
         return None
     finally:
-        pool.put_nowait(session_idx)
+        _pool_release(dc_id, pool, session_idx)
 
-async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int) -> Optional[bytes]:
+async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, expected_len: Optional[int] = None, force_network: bool = False) -> Optional[bytes]:
     key = (chat_id, msg_id, fetch_off)
     # L1: Memory Cache
     cached = _cache_get(key)
     if cached is not None:
-        return cached
+        if expected_len is not None and len(cached) < expected_len:
+            _log_stream(f"SHORT CHUNK: evicting poisoned RAM cache entry off={fetch_off} len={len(cached)}/{expected_len} msg={msg_id}", "W")
+            _chunk_cache.pop(key, None)
+        else:
+            _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=ram len={len(cached)}/{limit} msg={msg_id}", "I")
+            return cached[:expected_len] if expected_len is not None and len(cached) > expected_len else cached
 
     # L2: Fast Local Disk Cache (0ms replay/seeking)
     if _disk_cache_dir and _disk_cache_max_mb != 0:
@@ -1525,40 +1691,89 @@ async def _get_or_fetch_chunk(client: Client, chat_id: int, msg_id: int, fetch_o
                 with open(chunk_file, "rb") as f:
                     disk_bytes = f.read()
                 if disk_bytes:
-                    _cache_put(key, disk_bytes)
-                    return disk_bytes
+                    if expected_len is not None and len(disk_bytes) < expected_len:
+                        _log_stream(f"SHORT CHUNK: deleting poisoned disk cache entry off={fetch_off} len={len(disk_bytes)}/{expected_len} msg={msg_id}", "W")
+                        try:
+                            os.remove(chunk_file)
+                        except Exception:
+                            pass
+                    else:
+                        if expected_len is not None and len(disk_bytes) > expected_len:
+                            disk_bytes = disk_bytes[:expected_len]
+                        _log_stream(f"Chunk[off={fetch_off // (1024*1024)}MB]: cache=disk len={len(disk_bytes)}/{limit} msg={msg_id}", "I")
+                        _cache_put(key, disk_bytes)
+                        return disk_bytes
             except Exception as e:
                 print(f"[DiskCache] Read error: {e}")
 
-    # L3: Deduplicated Network Fetch
+    if force_network:
+        # If the original fetch already landed (or the chunk reached the
+        # cache while the hedge was being set up), reuse it instead of
+        # burning a second network fetch on the same bytes.
+        entry = _pending_fetches.get(key)
+        if entry is not None and entry[0].done() and not entry[0].cancelled():
+            try:
+                done_chunk = entry[0].result()
+            except Exception:
+                done_chunk = None
+            if done_chunk:
+                return done_chunk[:expected_len] if expected_len is not None and len(done_chunk) > expected_len else done_chunk
+        # Hedged duplicate fetch: bypass dedup so this runs as a second,
+        # independent network fetch racing the original. Cache checks above
+        # still apply, and length validation/cache-put inside
+        # _do_fetch_chunk_network are identical, so the loser cannot poison
+        # the cache and the winner is stored exactly once per key value.
+        return await _do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key, expected_len)
+
+    # L3: Deduplicated Network Fetch (shared across streams, waiter-refcounted)
     async with _fetch_dedup_lock:
-        task = _pending_fetches.get(key)
-        if task is None:
-            task = asyncio.create_task(_do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key))
-            _pending_fetches[key] = task
+        entry = _pending_fetches.get(key)
+        if entry is None or entry[0].done():
+            task = asyncio.create_task(_do_fetch_chunk_network(client, chat_id, msg_id, fetch_off, limit, key, expected_len))
+            entry = [task, 0]
+            _pending_fetches[key] = entry
+        entry[1] += 1
+        task = entry[0]
 
     try:
-        return await task
+        # shield: this waiter being cancelled must not cancel the shared fetch
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
-        async with _fetch_dedup_lock:
-            if _pending_fetches.get(key) is task:
-                _pending_fetches.pop(key, None)
-                if not task.done():
-                    task.cancel()
         raise
     except Exception:
         return None
     finally:
         async with _fetch_dedup_lock:
-            if _pending_fetches.get(key) is task and task.done():
+            entry[1] -= 1
+            if entry[1] <= 0:
+                if _pending_fetches.get(key) is entry:
+                    _pending_fetches.pop(key, None)
+                if not task.done():
+                    task.cancel()
+            elif task.done() and _pending_fetches.get(key) is entry:
                 _pending_fetches.pop(key, None)
 
-async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, key: Tuple[int, int, int]) -> Optional[bytes]:
+async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fetch_off: int, limit: int, key: Tuple[int, int, int], expected_len: Optional[int] = None) -> Optional[bytes]:
+    # Another pipeline/hedge may have cached this chunk after our caller
+    # checked: never fetch the same bytes twice when they are in RAM.
+    cached = _cache_get(key)
+    if cached is not None and (expected_len is None or len(cached) >= expected_len):
+        return cached[:expected_len] if expected_len is not None and len(cached) > expected_len else cached
+    await _acquire_global_fetch_budget()
     try:
+        # Re-check after waiting for a slot: the winner may have cached
+        # the chunk while this fetch queued behind the global budget.
+        cached = _cache_get(key)
+        if cached is not None and (expected_len is None or len(cached) >= expected_len):
+            return cached[:expected_len] if expected_len is not None and len(cached) > expected_len else cached
         file_id_obj = await _resolve_file_id(client, chat_id, msg_id)
         if not file_id_obj:
             return None
-        chunk = await _fetch_chunk_bytes(client, chat_id, msg_id, file_id_obj, fetch_off, limit)
+        chunk = await _fetch_chunk_bytes(client, chat_id, msg_id, file_id_obj, fetch_off, limit, expected_len)
+        if chunk and expected_len is not None and len(chunk) < expected_len:
+            return None
+        if chunk and expected_len is not None and len(chunk) > expected_len:
+            chunk = chunk[:expected_len]
         if chunk:
             _cache_put(key, chunk)
             if _disk_cache_dir and _disk_cache_max_mb != 0:
@@ -1569,13 +1784,29 @@ async def _do_fetch_chunk_network(client: Client, chat_id: int, msg_id: int, fet
     except Exception as e:
         print(f"[ChunkFetch] Error fetching chunk {key}: {e}")
         return None
+    finally:
+        _release_global_fetch_budget()
+
+def _stream_is_abandoned(session, now: float, completed_count: int = 0) -> bool:
+    if getattr(session, "_is_reading", False) or getattr(session, "_closed", False):
+        return False
+    if session.bytes_read <= 0 or session.bytes_read > _ABANDONED_MAX_DELIVERED_BYTES:
+        return False
+    if now - session._created_at < _ABANDONED_MIN_AGE_SEC:
+        return False
+    if now - session._last_active < _ABANDONED_IDLE_SEC:
+        return False
+    deque_chunks = (session.chunk_deque_bytes + (1024 * 1024) - 1) // (1024 * 1024)
+    buffered = session.queue.qsize() + completed_count + deque_chunks + (1 if session.current_partial else 0)
+    return buffered >= max(1, session.window_chunks - 1)
 
 class VirtualStreamSession:
-    def __init__(self, client: Client, chat_id: int, parts: List[Dict[str, Any]], start_byte: int, end_byte: int, stream_id: str = "", is_probe: bool = False):
+    def __init__(self, client: Client, chat_id: int, parts: List[Dict[str, Any]], start_byte: int, end_byte: int, stream_id: str = "", is_probe: bool = False, client_key: str = ""):
         self.stream_id = stream_id or str(uuid.uuid4())
         self.client = client
         self.chat_id = chat_id
         self.is_probe = bool(is_probe)
+        self.client_key = str(client_key or "")
         # Dynamically sort parts by partNumber and compute cumStart from sizeBytes reliably
         sorted_parts = sorted(parts, key=lambda p: int(p.get("partNumber", 1)))
         running_cum = 0
@@ -1595,26 +1826,47 @@ class VirtualStreamSession:
         self.total_to_read = max(0, end_byte - start_byte + 1)
         self.bytes_read = 0
         self.chunk_deque: deque = deque()
+        self.chunk_deque_bytes: int = 0
         self.current_partial: Optional[bytes] = None
         self.current_partial_offset: int = 0
-        # Pipeline buffer: Probes capped at 2MB; 32-bit devices capped to 4-6MB to eliminate Large Object Space (LOS) GC pauses;
-        # 64-bit devices strictly maintain Build 254 baseline (min 48MB, up to 128MB).
+        # Pipeline window (in 1 MiB chunks): probes capped at 2; 32-bit
+        # baseline 4-6 and 64-bit baseline 48-128 as before. But the
+        # window must also leave room for every configured worker to run:
+        # flow control counts queue + completed + deque + active tasks
+        # against it, so the old 6-chunk 32-bit cap starved 6 workers
+        # down to ~4 concurrent fetches (measured 27 Dec 2026). The
+        # window therefore grows to sessions + 6 chunks, capped by the
+        # user's Buffer Pipe setting; the pre-existing baseline is never
+        # reduced. Still fully byte-bounded: 6 sessions -> 12 MiB,
+        # 8 sessions -> 14 MiB maximum on 32-bit.
+        # Snapshot the session count with the window so a settings
+        # change never reshapes a running pipeline mid-flight.
+        self.session_count = _stream_session_count
         if self.is_probe:
             q_size = 2
         elif IS_32BIT:
-            q_size = max(4, min(6, _buffer_pipeline_mb))
+            baseline = max(4, min(6, _buffer_pipeline_mb))
+            q_size = max(baseline, min(_buffer_pipeline_mb, self.session_count + 6))
         else:
-            q_size = max(24, min(128, max(48, _buffer_pipeline_mb)))
+            baseline = max(24, min(128, max(48, _buffer_pipeline_mb)))
+            q_size = max(baseline, min(_buffer_pipeline_mb, self.session_count + 6))
+        self.window_chunks = q_size
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=q_size)
         self._closed = False
         self._eof = False
         self._is_reading = False
+        # Phase 0 instrumentation (no behaviour change): stall/first-byte/end-reason stats
+        self._created_at = time.time()
+        self._first_byte_ms: Optional[int] = None
+        self._stall_count = 0
+        self._stall_total_ms = 0
+        self._end_reason = "open"
         self._last_active = time.time()
         self.tasks = self._plan_tasks()
         self.prefetch_task: Optional[asyncio.Task] = None
         self.active_tasks: Set[asyncio.Task] = set()
         self.in_flight_keys: Set[Tuple[int, int, int]] = set()
-        _log_stream(f"Stream[{self.stream_id[:8]}]: Init chat={chat_id}, parts_count={len(self.parts)}, range={start_byte}-{end_byte} ({(self.total_to_read)/(1024*1024):.2f}MB), total_tasks={len(self.tasks)}, buffer_mb={q_size if self.is_probe else _buffer_pipeline_mb}, is_probe={self.is_probe}")
+        _log_stream(f"Stream[{self.stream_id[:8]}]: Init chat={chat_id}, parts_count={len(self.parts)}, range={start_byte}-{end_byte} ({(self.total_to_read)/(1024*1024):.2f}MB), total_tasks={len(self.tasks)}, buffer_mb={q_size if self.is_probe else _buffer_pipeline_mb}, sessions={self.session_count}, window_chunks={self.window_chunks}, is_32bit={IS_32BIT}, is_probe={self.is_probe}")
         if self.tasks:
             _log_stream(f"Stream[{self.stream_id[:8]}]: Task[0] msg_id={self.tasks[0]['msg_id']}, off={self.tasks[0]['fetch_off']}, slice={self.tasks[0]['s_start']}-{self.tasks[0]['s_end']}")
 
@@ -1666,7 +1918,10 @@ class VirtualStreamSession:
                     "fetch_off": fetch_off,
                     "limit": CHUNK_SIZE,
                     "s_start": s_start,
-                    "s_end": s_end
+                    "s_end": s_end,
+                    # Full expected chunk length (last chunk of a part is legitimately
+                    # short); used to reject truncated chunks before they are cached.
+                    "expected_len": min(CHUNK_SIZE, part_size - fetch_off)
                 })
 
             pos = cum_end + 1
@@ -1679,7 +1934,7 @@ class VirtualStreamSession:
         if not self._closed and self.prefetch_task is None:
             self.prefetch_task = asyncio.create_task(self._prefetch_loop())
 
-    async def _fetch_task_slice(self, t_info: Dict[str, Any]) -> Optional[bytes]:
+    async def _fetch_task_slice(self, t_info: Dict[str, Any], force_network: bool = False) -> Optional[bytes]:
         msg_id = t_info["msg_id"]
         fetch_off = t_info["fetch_off"]
         limit = t_info["limit"]
@@ -1688,11 +1943,13 @@ class VirtualStreamSession:
         key = (self.chat_id, msg_id, fetch_off)
         self.in_flight_keys.add(key)
         try:
-            raw_chunk = await _get_or_fetch_chunk(self.client, self.chat_id, msg_id, fetch_off, limit)
+            raw_chunk = await _get_or_fetch_chunk(self.client, self.chat_id, msg_id, fetch_off, limit, t_info.get("expected_len"), force_network=force_network)
             if raw_chunk is None:
                 return None
 
             chunk_len = len(raw_chunk)
+            if chunk_len < s_end:
+                _log_stream(f"HOLE: Stream[{self.stream_id[:8]}] msg={msg_id} off={fetch_off} chunk_len={chunk_len} needed_slice_end={s_end}", "W")
             if s_start >= chunk_len:
                 return b""
             end_idx = min(chunk_len, s_end) if s_end is not None else chunk_len
@@ -1731,7 +1988,7 @@ class VirtualStreamSession:
                 for t_idx in range(1, total_tasks):
                     if self._closed:
                         break
-                    while self.queue.qsize() > 0 and not self._closed:
+                    while (self.queue.qsize() > 0 or self.chunk_deque_bytes > 0) and not self._closed:
                         await asyncio.sleep(0.04)
                     if self._closed:
                         break
@@ -1771,17 +2028,32 @@ class VirtualStreamSession:
                 except (asyncio.TimeoutError, Exception):
                     pass
 
-            # Worker Concurrency: 3 workers across 3 striped MTProto sessions
-            MAX_IN_FLIGHT = 3
+            # Worker concurrency = configured session count (default 6),
+            # snapshotted with the pipeline window at stream creation:
+            # a settings change applies to new streams, never reshapes
+            # a running pipeline mid-flight.
+            MAX_IN_FLIGHT = self.session_count
             next_task_idx = next_seq_to_emit
             completed_chunks: Dict[int, bytes] = {}
-            active_tasks_map: Dict[asyncio.Task, int] = {}
+            # task -> {idx, started, hedge}. A hedged head chunk has two
+            # entries with the same idx racing; first success wins.
+            active_tasks_map: Dict[asyncio.Task, Dict[str, Any]] = {}
             task_retries: Dict[int, int] = {}
+            hedged_task_idxs: Set[int] = set()
+            # Fixed threshold, deliberately above normal chunk latency:
+            # measured median 2.46s / p90 3.80s, so the old 2.75s hedged
+            # roughly every third chunk (38 starts, 13 wins) and wasted
+            # bandwidth on duplicates during a deficit. 4.5s keeps the
+            # hedge for genuine tail cases only.
+            HEDGE_AFTER_SEC = 4.5
+
+            def _track(task: asyncio.Task, idx: int, hedge: bool = False):
+                self.active_tasks.add(task)
+                active_tasks_map[task] = {"idx": idx, "started": time.time(), "hedge": hedge}
 
             # If t1_task is still in flight from cushion attempt, attach it
             if 't1_task' in locals() and not t1_task.done() and next_seq_to_emit == 1:
-                self.active_tasks.add(t1_task)
-                active_tasks_map[t1_task] = 1
+                _track(t1_task, 1)
                 next_task_idx = 2
 
             while (next_seq_to_emit < total_tasks) and not self._closed:
@@ -1789,12 +2061,22 @@ class VirtualStreamSession:
                 # Only check idle timeout if the player is NOT currently inside read_bytes
                 idle_sec = time.time() - self._last_active
                 if not getattr(self, "_is_reading", False):
-                    if (self.queue.qsize() > 0 or len(completed_chunks) > 0) and idle_sec > 60.0:
-                        _log_stream(f"Stream[{self.stream_id[:8]}]: Abandoned stream detected ({idle_sec:.1f}s without player reads while data waiting). Terminating background prefetch.", "I")
+                    if _stream_is_abandoned(self, time.time(), len(completed_chunks)):
+                        _log_stream(f"Stream[{self.stream_id[:8]}]: Abandoned stream kill (delivered={self.bytes_read / (1024*1024):.2f}MB, queue={self.queue.qsize()}/{self.window_chunks}, idle={idle_sec:.1f}s). Terminating orphan pipeline.", "W")
+                        self._end_reason = "abandoned_kill"
                         self._closed = True
                         break
-                    elif idle_sec > 90.0:
+                    # 10 minutes, not 60s: pausing a movie is normal, and a
+                    # paused stream holds only its bounded buffer window.
+                    # Killing at 60s forced a truncated resume.
+                    if (self.queue.qsize() > 0 or len(completed_chunks) > 0) and idle_sec > 600.0:
+                        _log_stream(f"Stream[{self.stream_id[:8]}]: Abandoned stream detected ({idle_sec:.1f}s without player reads while data waiting). Terminating background prefetch.", "I")
+                        self._end_reason = "idle_kill"
+                        self._closed = True
+                        break
+                    elif idle_sec > 660.0:
                         _log_stream(f"Stream[{self.stream_id[:8]}]: Idle timeout ({idle_sec:.1f}s without player reads). Terminating stream.", "I")
+                        self._end_reason = "idle_kill"
                         self._closed = True
                         break
 
@@ -1802,15 +2084,18 @@ class VirtualStreamSession:
 
                 # 1. Fill available worker slots up to effective_max_in_flight
                 while next_task_idx < total_tasks and len(active_tasks_map) < effective_max_in_flight and not self._closed:
-                    # Flow control: pause scheduling if queue + completed chunks reaches pipeline limit
-                    if (self.queue.qsize() + len(completed_chunks)) >= self.queue.maxsize:
+                    # Flow control (byte-based window): queue + completed + deque +
+                    # partial must stay within the pipeline limit. The deque was
+                    # previously uncounted, so buffered RAM could grow unbounded.
+                    deque_chunks = (self.chunk_deque_bytes + (1024 * 1024) - 1) // (1024 * 1024)
+                    buffered_chunks = self.queue.qsize() + len(completed_chunks) + deque_chunks + len(active_tasks_map) + (1 if self.current_partial else 0)
+                    if buffered_chunks >= self.window_chunks:
                         break
                     t_idx = next_task_idx
                     t_info = self.tasks[t_idx]
                     next_task_idx += 1
                     task = asyncio.create_task(self._fetch_task_slice(t_info))
-                    self.active_tasks.add(task)
-                    active_tasks_map[task] = t_idx
+                    _track(task, t_idx)
 
                 if not active_tasks_map:
                     if next_seq_to_emit < total_tasks:
@@ -1819,26 +2104,72 @@ class VirtualStreamSession:
                         continue
                     break
 
-                # 2. Wait for ANY task to complete (Sliding Window out-of-order)
-                done, _ = await asyncio.wait(active_tasks_map.keys(), return_when=asyncio.FIRST_COMPLETED)
+                # 2. Wait for ANY task to complete (Sliding Window out-of-order).
+                # Short timeout so the head-of-line hedge check below runs
+                # even when nothing completes.
+                done, _ = await asyncio.wait(active_tasks_map.keys(), timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+
+                # Hedged head chunk: if the chunk blocking emit has been in
+                # flight >4.5s while the player has nothing buffered, race
+                # a duplicate fetch on another session (pool has a dedicated
+                # extra token for this). Only the head chunk, once per chunk:
+                # hedging everything would waste bandwidth in a deficit.
+                if (not self._closed
+                        and next_seq_to_emit not in completed_chunks
+                        and next_seq_to_emit not in hedged_task_idxs
+                        and self.queue.qsize() == 0
+                        and self.chunk_deque_bytes == 0):
+                    head_entries = [info for info in active_tasks_map.values() if info["idx"] == next_seq_to_emit]
+                    if len(head_entries) == 1:
+                        head_age = time.time() - head_entries[0]["started"]
+                        if head_age > HEDGE_AFTER_SEC:
+                            hedged_task_idxs.add(next_seq_to_emit)
+                            hedge_task = asyncio.create_task(
+                                self._fetch_task_slice(self.tasks[next_seq_to_emit], force_network=True))
+                            _track(hedge_task, next_seq_to_emit, hedge=True)
+                            _log_stream(f"HEDGE: Stream[{self.stream_id[:8]}] task {next_seq_to_emit} stuck {head_age:.1f}s at head, duplicate fetch started", "W")
+
                 for done_task in done:
-                    t_idx = active_tasks_map.pop(done_task, None)
+                    done_info = active_tasks_map.pop(done_task, None)
                     self.active_tasks.discard(done_task)
-                    if t_idx is None:
+                    if done_info is None:
                         continue
+                    t_idx = done_info["idx"]
+                    was_hedge = done_info["hedge"]
 
                     try:
                         chunk_data = done_task.result()
                     except asyncio.CancelledError:
-                        break
+                        if self._closed:
+                            break
+                        # A cancelled fetch must not leave a permanent hole at
+                        # next_seq_to_emit: fall through to the retry path below.
+                        _log_stream(f"HOLE: Stream[{self.stream_id[:8]}] task {t_idx} fetch cancelled, retrying", "W")
+                        chunk_data = None
                     except Exception as e:
                         print(f"[VirtualStreamSession] Exception in task {t_idx}: {e}", flush=True)
                         chunk_data = None
 
+                    # Sibling = the other racer for the same chunk (hedge pair)
+                    siblings = [t for t, info in active_tasks_map.items() if info["idx"] == t_idx]
                     if chunk_data is not None:
-                        completed_chunks[t_idx] = chunk_data
-                        if len(chunk_data) > 0 and ((t_idx + 1) % 10 == 0 or (t_idx + 1) == total_tasks):
-                            _log_stream(f"Stream[{self.stream_id[:8]}]: Prefetched task {t_idx+1}/{total_tasks} (queue={self.queue.qsize()}, buffered={len(completed_chunks)})")
+                        if t_idx not in completed_chunks:
+                            completed_chunks[t_idx] = chunk_data
+                            if siblings or was_hedge:
+                                _log_stream(f"HEDGE: Stream[{self.stream_id[:8]}] task {t_idx} {'hedge won' if was_hedge else 'original won, hedge cancelled'} after {time.time() - done_info['started']:.1f}s", "W")
+                            if len(chunk_data) > 0 and ((t_idx + 1) % 10 == 0 or (t_idx + 1) == total_tasks):
+                                _log_stream(f"Stream[{self.stream_id[:8]}]: Prefetched task {t_idx+1}/{total_tasks} (queue={self.queue.qsize()}, buffered={len(completed_chunks)})")
+                        # Loser(s) must not double-emit or keep burning a
+                        # session: cancel them; waiter-refcounting keeps any
+                        # shared fetch alive for other streams.
+                        for sib in siblings:
+                            active_tasks_map.pop(sib, None)
+                            self.active_tasks.discard(sib)
+                            sib.cancel()
+                    elif siblings:
+                        # One racer failed but the other is still in flight:
+                        # wait for it instead of consuming a retry.
+                        _log_stream(f"HEDGE: Stream[{self.stream_id[:8]}] task {t_idx} {'hedge' if was_hedge else 'original'} failed, waiting for sibling", "W")
                     else:
                         # Resilient Retry
                         curr_retries = task_retries.get(t_idx, 0) + 1
@@ -1846,10 +2177,10 @@ class VirtualStreamSession:
                         if curr_retries <= 3 and not self._closed:
                             print(f"[VirtualStreamSession] Task {t_idx} returned None, retry {curr_retries}/3...", flush=True)
                             retry_task = asyncio.create_task(self._fetch_task_slice(self.tasks[t_idx]))
-                            self.active_tasks.add(retry_task)
-                            active_tasks_map[retry_task] = t_idx
+                            _track(retry_task, t_idx)
                         else:
                             print(f"[VirtualStreamSession] Task {t_idx} exhausted retries, stopping stream", flush=True)
+                            self._end_reason = "backend_eof"
                             self._closed = True
                             break
 
@@ -1872,6 +2203,20 @@ class VirtualStreamSession:
             self.active_tasks.clear()
             await self.queue.put(None)
 
+    def _drain_queue_into_deque(self, max_deque_bytes: int):
+        # Move at most enough queued chunks to cover one read (+1 chunk slack).
+        # Draining the whole queue here is what made chunk_deque unbounded:
+        # queue refilled while the deque kept growing whenever download
+        # outran playback.
+        while not self.queue.empty() and self.chunk_deque_bytes < max_deque_bytes:
+            item = self.queue.get_nowait()
+            if item is None:
+                self._eof = True
+                break
+            if item:
+                self.chunk_deque.append(item)
+                self.chunk_deque_bytes += len(item)
+
     async def read_bytes(self, max_bytes: int) -> bytes:
         self._is_reading = True
         self._last_active = time.time()
@@ -1880,33 +2225,31 @@ class VirtualStreamSession:
                 self._has_logged_first_read = True
                 _log_stream(f"Stream[{self.stream_id[:8]}]: First read_bytes from player (max_bytes={max_bytes})")
 
-            # Drain all items already queued into chunk_deque
-            while not self.queue.empty():
-                item = self.queue.get_nowait()
-                if item is None:
-                    self._eof = True
-                    break
-                if item:
-                    self.chunk_deque.append(item)
+            # Drain only enough queued items to cover this read (+1 chunk slack)
+            drain_limit = max_bytes + (1024 * 1024)
+            self._drain_queue_into_deque(drain_limit)
 
             # If buffer is empty and stream is active, wait for the incoming chunk
             if not self.chunk_deque and self.current_partial is None and not self._closed and not self._eof:
+                t_wait = time.time()
                 try:
                     item = await asyncio.wait_for(self.queue.get(), timeout=25.0)
+                    wait_ms = int((time.time() - t_wait) * 1000)
+                    if wait_ms > 1000:
+                        self._stall_count += 1
+                        self._stall_total_ms += wait_ms
                     self._last_active = time.time()
                     if item is None:
                         self._eof = True
                     elif item:
                         self.chunk_deque.append(item)
-                        # Drain any additional items that completed in the meantime
-                        while not self.queue.empty():
-                            extra = self.queue.get_nowait()
-                            if extra is None:
-                                self._eof = True
-                                break
-                            if extra:
-                                self.chunk_deque.append(extra)
+                        self.chunk_deque_bytes += len(item)
+                        # Drain any additional items that completed in the meantime,
+                        # still bounded by this read's drain limit
+                        self._drain_queue_into_deque(drain_limit)
                 except asyncio.TimeoutError:
+                    self._stall_count += 1
+                    self._stall_total_ms += int((time.time() - t_wait) * 1000)
                     _log_stream(f"Stream[{self.stream_id[:8]}]: Temporary queue wait timeout", level="W")
                     if self.prefetch_task and self.prefetch_task.done():
                         self._eof = True
@@ -1931,6 +2274,8 @@ class VirtualStreamSession:
                     self.current_partial_offset += take
                     collected += take
                     self.bytes_read += collected
+                    if self._first_byte_ms is None and collected > 0:
+                        self._first_byte_ms = int((time.time() - self._created_at) * 1000)
                     return parts[0] if len(parts) == 1 else b"".join(parts)
 
             # Pull whole or partial chunks from deque without memmove
@@ -1939,15 +2284,19 @@ class VirtualStreamSession:
                 needed = max_bytes - collected
                 if len(head) <= needed:
                     parts.append(self.chunk_deque.popleft())
+                    self.chunk_deque_bytes -= len(head)
                     collected += len(head)
                 else:
                     parts.append(head[:needed])
                     self.current_partial = self.chunk_deque.popleft()
+                    self.chunk_deque_bytes -= len(head)
                     self.current_partial_offset = needed
                     collected += needed
                     break
 
             self.bytes_read += collected
+            if self._first_byte_ms is None and collected > 0:
+                self._first_byte_ms = int((time.time() - self._created_at) * 1000)
             return parts[0] if len(parts) == 1 else b"".join(parts)
         finally:
             self._is_reading = False
@@ -1969,7 +2318,11 @@ class VirtualStreamSession:
     def _do_close_loop_safe(self):
         try:
             pct = (self.bytes_read * 100 / max(1, self.total_to_read))
-            _log_stream(f"Stream[{self.stream_id[:8]}]: Closed. Delivered {self.bytes_read / (1024*1024):.2f} MB of {self.total_to_read / (1024*1024):.2f} MB ({pct:.1f}%)")
+            end_reason = self._end_reason
+            if end_reason == "open":
+                end_reason = "complete" if self.bytes_read >= self.total_to_read else "client_disconnect"
+            duration_ms = int((time.time() - self._created_at) * 1000)
+            _log_stream(f"Stream[{self.stream_id[:8]}]: Closed. Delivered {self.bytes_read / (1024*1024):.2f} MB of {self.total_to_read / (1024*1024):.2f} MB ({pct:.1f}%) promised={self.total_to_read} delivered={self.bytes_read} duration={duration_ms}ms first_byte={self._first_byte_ms}ms stalls={self._stall_count}/{self._stall_total_ms}ms end_reason={end_reason} deque_chunks={len(self.chunk_deque)} deque_bytes={self.chunk_deque_bytes} queue={self.queue.qsize()}")
             self._closed = True
             self._eof = True
             if self.prefetch_task and not self.prefetch_task.done():
@@ -1979,6 +2332,7 @@ class VirtualStreamSession:
                     t.cancel()
             self.active_tasks.clear()
             self.chunk_deque.clear()
+            self.chunk_deque_bytes = 0
             self.current_partial = None
             self.current_partial_offset = 0
             while not self.queue.empty():
@@ -1991,16 +2345,15 @@ class VirtualStreamSession:
             except Exception:
                 pass
 
-            # Instantly cancel all pending background chunk network fetches for this session!
-            for k in list(self.in_flight_keys):
-                t = _pending_fetches.pop(k, None)
-                if t and not t.done():
-                    t.cancel()
+            # Shared chunk fetches are waiter-refcounted: cancelling this stream's
+            # own tasks above drops its waiter refs, and a fetch is only cancelled
+            # when its last waiter goes away. Never pop/cancel _pending_fetches here,
+            # another stream may be waiting on the same chunk.
             self.in_flight_keys.clear()
         except Exception as e:
             print(f"[VirtualStreamSession._do_close_loop_safe] Error: {e}", flush=True)
 
-def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, parts_json: str, start_byte: int, end_byte: int, is_probe: bool = False) -> str:
+def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, parts_json: str, start_byte: int, end_byte: int, is_probe: bool = False, client_key: str = "") -> str:
     """
     Initializes a virtual byte stream with concurrent pre-buffering and returns a unique stream_id.
     Supports concurrent HTTP 206 range requests (header demuxing, cues indexing, and playback).
@@ -2009,8 +2362,11 @@ def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, pa
 
     async def _async_create():
         now = time.time()
-        # Clean up any streams that have been idle for > 60s (with buffer) or > 90s (without reads)
-        expired = [sid for sid, s in list(_active_streams.items()) if not getattr(s, "_is_reading", False) and (now - s._last_active > 90.0 or (now - s._last_active > 60.0 and (s.queue.qsize() > 0 or s.bytes_read > 0)))]
+        # Evict abandoned orphans quickly; genuinely paused playback
+        # keeps the same 10-minute protection as the prefetch loop.
+        expired = [sid for sid, s in list(_active_streams.items())
+                   if _stream_is_abandoned(s, now)
+                   or (not getattr(s, "_is_reading", False) and now - s._last_active > 660.0)]
         for sid in expired:
             s = _active_streams.pop(sid, None)
             if s:
@@ -2024,9 +2380,25 @@ def create_stream(api_id: int, api_hash: str, session_str: str, chat_id: int, pa
 
         stream_id = str(uuid.uuid4())
         _log_stream(f"create_stream: id={stream_id[:8]}, chat={chat_id}, range={start_byte}-{end_byte} ({(end_byte - start_byte + 1)/(1024*1024):.2f}MB), parts={len(parts)}, is_probe={bool(is_probe)}")
-        session = VirtualStreamSession(client, int(chat_id), parts, int(start_byte), int(end_byte), stream_id=stream_id, is_probe=bool(is_probe))
-        session.start_prefetch()
+        session = VirtualStreamSession(client, int(chat_id), parts, int(start_byte), int(end_byte), stream_id=stream_id, is_probe=bool(is_probe), client_key=str(client_key or ""))
+        # Single playback pipeline per client, enforced here in the event
+        # loop so racing HTTP requests cannot both survive: a new
+        # non-probe stream closes every earlier non-probe stream from the
+        # same client. Sequential range players (Infuse) otherwise leave
+        # orphan pipelines prefetching against the same pool tokens.
+        # No await between this check and registration, so it is atomic
+        # with respect to other create_stream coroutines. Probes are
+        # exempt and never supersede playback.
+        if not session.is_probe and session.client_key:
+            for old_id, old in list(_active_streams.items()):
+                if (old_id != stream_id and not getattr(old, "is_probe", False)
+                        and getattr(old, "client_key", "") == session.client_key):
+                    _log_stream(f"Stream[{old_id[:8]}]: Superseded by new playback stream {stream_id[:8]} from same client, closing orphan pipeline", "W")
+                    _active_streams.pop(old_id, None)
+                    old._end_reason = "superseded"
+                    old._do_close_loop_safe()
         _active_streams[stream_id] = session
+        session.start_prefetch()
         return stream_id
 
     try:
@@ -2353,19 +2725,28 @@ def reset_session_and_cache() -> str:
     """Disconnects Pyrogram clients and purges in-memory chunk caches, streams, and resolved channel maps upon logout."""
     async def _async_reset():
         global _auth_client, _stream_client, _chunk_cache, _file_id_cache, _active_streams, _resolved_channels
-        global _pending_fetches, _pending_file_resolutions
+        global _pending_fetches, _pending_file_resolutions, _dc_auth_keys
 
-        # 1. Cancel active stream tasks
-        for s_id, s_info in list(_active_streams.items()):
+        # 1. Close active streams. Values are VirtualStreamSession objects, not
+        # dicts — the old s_info.get("task") raised AttributeError per stream
+        # (swallowed), so streams were never actually cancelled on logout.
+        for s_id, stream in list(_active_streams.items()):
             try:
-                task = s_info.get("task")
-                if task and not task.done():
-                    task.cancel()
+                stream._end_reason = "logout"
+                stream.close()
             except Exception:
                 pass
         _active_streams.clear()
 
-        # 2. Disconnect stream client
+        # 2. Stop media sessions and cancel pending fetches so the next account
+        # cannot reuse the previous user's authenticated MTProto sessions.
+        try:
+            await _reset_all_media_sessions()
+        except Exception as e:
+            _log_stream(f"Notice resetting media sessions on logout: {e}", "W")
+        _dc_auth_keys.clear()
+
+        # 3. Disconnect stream client
         if _stream_client is not None:
             try:
                 if _stream_client.is_connected:
@@ -2374,7 +2755,7 @@ def reset_session_and_cache() -> str:
                 _log_stream(f"Notice disconnecting stream client on logout: {e}", "W")
             _stream_client = None
 
-        # 3. Disconnect auth client
+        # 4. Disconnect auth client
         if _auth_client is not None:
             try:
                 if _auth_client.is_connected:
@@ -2383,11 +2764,14 @@ def reset_session_and_cache() -> str:
                 _log_stream(f"Notice disconnecting auth client on logout: {e}", "W")
             _auth_client = None
 
-        # 4. Clear LRU RAM cache and metadata mappings
+        # 5. Clear LRU RAM cache and metadata mappings
         _chunk_cache.clear()
         _file_id_cache.clear()
         _resolved_channels.clear()
         _pending_fetches.clear()
+        for _key, _task in list(_pending_file_resolutions.items()):
+            if _task and not _task.done():
+                _task.cancel()
         _pending_file_resolutions.clear()
         _log_stream("All in-memory caches and client sessions reset on logout", "I")
         return "ok"

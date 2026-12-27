@@ -1300,6 +1300,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             bufferChunkSizeKb = prefs.getInt("buffer_chunk_kb", 512),
             diskCacheMb = prefs.getInt("disk_cache_mb", 2048),
             bufferPipelineMb = bufMb,
+            streamSessionCount = prefs.getInt("stream_session_count", 6).coerceIn(3, 8),
             customPosterUrl = prefs.getString("custom_poster_url", "") ?: "",
             customPosterApiKey = prefs.getString("custom_poster_api_key", "") ?: "",
             tmdbApiKey = prefs.getString("tmdb_api_key", "") ?: "",
@@ -1334,6 +1335,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             putInt("buffer_chunk_kb", cfg.bufferChunkSizeKb)
             putInt("disk_cache_mb", cfg.diskCacheMb)
             putInt("buffer_pipeline_mb", cfg.bufferPipelineMb)
+            putInt("stream_session_count", cfg.streamSessionCount.coerceIn(3, 8))
             putString("custom_poster_url", cfg.customPosterUrl)
             putString("custom_poster_api_key", cfg.customPosterApiKey)
             putString("tmdb_api_key", cfg.tmdbApiKey)
@@ -1363,7 +1365,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         }
         _config.value = cfg
         StreamerForegroundService.activeConfig = cfg
-        tgClient.updateStreamCacheConfig(cfg.diskCacheMb, cfg.bufferPipelineMb)
+        tgClient.updateStreamCacheConfig(cfg.diskCacheMb, cfg.bufferPipelineMb, cfg.streamSessionCount)
         if (cfg.skipExactDuplicates) {
             tgClient.cleanupExactDuplicates()
         } else {
@@ -1457,16 +1459,17 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         Toast.makeText(getApplication(), "✓ Streaming preferences saved", Toast.LENGTH_SHORT).show()
     }
 
-    fun updateServerNetwork(port: Int, diskCacheMb: Int, bufferPipelineMb: Int, remoteUrl: String, startOnBoot: Boolean) {
+    fun updateServerNetwork(port: Int, diskCacheMb: Int, bufferPipelineMb: Int, remoteUrl: String, startOnBoot: Boolean, streamSessionCount: Int = 6) {
         val updated = _config.value.copy(
             port = port,
             diskCacheMb = diskCacheMb,
             bufferPipelineMb = bufferPipelineMb,
+            streamSessionCount = streamSessionCount.coerceIn(3, 8),
             remotePublicUrl = remoteUrl.trim(),
             startOnBoot = startOnBoot
         )
         saveStoredConfig(updated)
-        Toast.makeText(getApplication(), "✓ Server settings saved (Port: $port, Cache: ${diskCacheMb}MB, Buffer: ${bufferPipelineMb}MB)", Toast.LENGTH_SHORT).show()
+        Toast.makeText(getApplication(), "✓ Server settings saved (Port: $port, Cache: ${diskCacheMb}MB, Buffer: ${bufferPipelineMb}MB, Sessions: ${updated.streamSessionCount})", Toast.LENGTH_SHORT).show()
     }
 
     fun restoreServerDefaults(): ServerConfig {
@@ -1475,11 +1478,12 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             port = 7788,
             diskCacheMb = 2048,
             bufferPipelineMb = 64,
+            streamSessionCount = 6,
             autoSleepEnabled = false,
             autoSleepTimeoutMinutes = 30
         )
         saveStoredConfig(updated)
-        Toast.makeText(getApplication(), "✓ Defaults restored: Cache 2048MB, Buffer 64MB, Port 7788", Toast.LENGTH_SHORT).show()
+        Toast.makeText(getApplication(), "✓ Defaults restored: Cache 2048MB, Buffer 64MB, Sessions 6, Port 7788", Toast.LENGTH_SHORT).show()
         return updated
     }
 
