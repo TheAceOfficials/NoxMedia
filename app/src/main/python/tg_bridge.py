@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 import traceback
 import re
@@ -248,14 +249,35 @@ def _save_chunk_to_disk_sync(chat_id: int, msg_id: int, fetch_off: int, limit: i
     except Exception as e:
         print(f"[DiskCache] Write error: {e}", flush=True)
 
+# Dedicated bounded executor for disk-cache writes: the default executor is
+# unbounded, so slow storage queued unlimited 1MiB write jobs. Cache writes
+# are best-effort — when the queue is full the write is dropped, streaming
+# never blocks on cache.
+_disk_write_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="DiskCacheWrite")
+_DISK_WRITE_QUEUE_MAX = 8
+_disk_write_pending = 0
+_disk_write_lock = threading.Lock()
+
 def _save_chunk_to_disk(chat_id: int, msg_id: int, fetch_off: int, limit: int, data: bytes):
+    global _disk_write_pending
     if not _disk_cache_dir or _disk_cache_max_mb <= 0:
         return
+    with _disk_write_lock:
+        if _disk_write_pending >= _DISK_WRITE_QUEUE_MAX:
+            return
+        _disk_write_pending += 1
+    def _job():
+        global _disk_write_pending
+        try:
+            _save_chunk_to_disk_sync(chat_id, msg_id, fetch_off, limit, data)
+        finally:
+            with _disk_write_lock:
+                _disk_write_pending -= 1
     try:
-        loop = _ensure_event_loop()
-        loop.run_in_executor(None, _save_chunk_to_disk_sync, chat_id, msg_id, fetch_off, limit, data)
+        _disk_write_executor.submit(_job)
     except Exception:
-        pass
+        with _disk_write_lock:
+            _disk_write_pending -= 1
 
 def _prune_disk_cache():
     try:
