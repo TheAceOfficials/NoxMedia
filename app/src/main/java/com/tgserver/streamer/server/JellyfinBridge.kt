@@ -58,7 +58,11 @@ class JellyfinBridge(
     val defaultUserId = "a1b2c3d4e5f64789a0b1c2d3e4f5a6b7"
     val defaultSessionId = "e1f2a3b4c5d64789a0b1c2d3e4f5a6b8"
     val defaultUserName = "NoxMedia"
-    val accessToken = "nox_token_12345"
+    // Real Jellyfin access tokens are 32-character hex strings. Strict clients
+    // validate the shape during the fresh-connect flow, so issue the same format.
+    // The bridge never validates the token, so already-connected clients that
+    // still present an older token keep working.
+    val accessToken = "a94a8fe5ccb19ba61c4c0873d391e987"
 
     // Fixed canonical 32-hex GUIDs for root virtual libraries
     val libMoviesHex = "10000000000000000000000000000001"
@@ -677,7 +681,7 @@ class JellyfinBridge(
                     handleUsersPublic()
                 }
                 lowerUri == "/users/authenticatebyname" -> {
-                    handleAuthenticateByName(session, params)
+                    handleAuthenticateByName(session, params, headers)
                 }
                 lowerUri == "/users/me" -> {
                     handleGetUser(defaultUserName)
@@ -1012,19 +1016,36 @@ class JellyfinBridge(
                 "DisplayMissingEpisodes" to false,
                 "GroupedFolders" to emptyList<String>(),
                 "SubtitleMode" to "Default",
+                "DisplayCollectionsView" to false,
                 "OrderedViews" to emptyList<String>(),
                 "LatestItemsExcludes" to emptyList<String>(),
                 "MyMediaExcludes" to emptyList<String>(),
                 "HidePlayedInLatest" to false,
                 "RememberAudioSelections" to true,
                 "RememberSubtitleSelections" to true,
-                "EnableNextEpisodeAutoPlay" to true
+                "EnableNextEpisodeAutoPlay" to true,
+                "AudioLanguagePreference" to "eng",
+                "CastReceiverId" to ""
             ),
+            // Full UserPolicy shape. The EnableAll* flags matter most: without
+            // them a strict client decoding defaults sees EnabledFolders=[] and
+            // concludes the user has access to no libraries at all, which fails
+            // the fresh-connect validation even though browsing with a cached
+            // session keeps working.
             "Policy" to mapOf(
                 "IsAdministrator" to true,
                 "IsHidden" to false,
+                "EnableCollectionManagement" to true,
+                "EnableSubtitleManagement" to true,
+                "EnableLyricManagement" to true,
                 "IsDisabled" to false,
+                "BlockedTags" to emptyList<String>(),
+                "AllowedTags" to emptyList<String>(),
                 "EnableUserPreferenceAccess" to true,
+                "AccessSchedules" to emptyList<String>(),
+                "BlockUnratedItems" to emptyList<String>(),
+                "EnableRemoteControlOfOtherUsers" to true,
+                "EnableSharedDeviceControl" to true,
                 "EnableRemoteAccess" to true,
                 "EnableLiveTvManagement" to true,
                 "EnableLiveTvAccess" to true,
@@ -1032,14 +1053,29 @@ class JellyfinBridge(
                 "EnableAudioPlaybackTranscoding" to true,
                 "EnableVideoPlaybackTranscoding" to true,
                 "EnablePlaybackRemuxing" to true,
-                "EnableContentDownloading" to true,
+                "ForceRemoteSourceTranscoding" to false,
                 "EnableContentDeletion" to false,
+                "EnableContentDeletionFromFolders" to emptyList<String>(),
+                "EnableContentDownloading" to true,
                 "EnableSyncTranscoding" to false,
+                "EnableMediaConversion" to false,
+                "EnabledDevices" to emptyList<String>(),
+                "EnableAllDevices" to true,
+                "EnabledChannels" to emptyList<String>(),
+                "EnableAllChannels" to true,
+                "EnabledFolders" to emptyList<String>(),
+                "EnableAllFolders" to true,
+                "InvalidLoginAttemptCount" to 0,
+                "LoginAttemptsBeforeLockout" to -1,
+                "MaxActiveSessions" to 0,
                 "EnablePublicSharing" to false,
+                "BlockedMediaFolders" to emptyList<String>(),
                 "BlockedChannels" to emptyList<String>(),
                 "PublicChannels" to emptyList<String>(),
-                "EnabledChannels" to emptyList<String>(),
-                "EnabledFolders" to emptyList<String>(),
+                "RemoteClientBitrateLimit" to 0,
+                "AuthenticationProviderId" to "Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider",
+                "PasswordResetProviderId" to "Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider",
+                "SyncPlayAccess" to "CreateAndJoinGroups",
                 "SimultaneousStreamLimit" to 0,
                 "DeviceAccessMode" to "All"
             )
@@ -1050,7 +1086,82 @@ class JellyfinBridge(
         return jsonResponse(listOf(buildUserDto(defaultUserName)))
     }
 
-    private fun handleAuthenticateByName(session: IHTTPSession, params: Map<String, String>): Response {
+    /**
+     * Parses the Jellyfin/Emby client identification header, e.g.
+     * `MediaBrowser Client="Infuse", Device="iPad", DeviceId="...", Version="8.3"`.
+     * Returns the quoted key/value pairs; empty when the header is absent.
+     */
+    private fun parseClientAuthHeader(headers: Map<String, String>): Map<String, String> {
+        val raw = headers["x-emby-authorization"] ?: headers["X-Emby-Authorization"]
+            ?: headers["authorization"] ?: headers["Authorization"] ?: return emptyMap()
+        val result = mutableMapOf<String, String>()
+        Regex("""(\w+)="([^"]*)"""").findAll(raw).forEach { match ->
+            result[match.groupValues[1].lowercase()] = match.groupValues[2]
+        }
+        return result
+    }
+
+    /**
+     * Full SessionInfoDto shape. Strict clients decode several of these fields
+     * as non-optional during the fresh-connect flow, so keep the complete set
+     * even though most values are static for this bridge.
+     */
+    private fun buildSessionInfo(
+        username: String,
+        remoteIp: String?,
+        clientInfo: Map<String, String> = emptyMap()
+    ): Map<String, Any?> {
+        val isoNow = getIsoTimestamp()
+        return mapOf(
+            "PlayState" to mapOf(
+                "CanSeek" to true,
+                "IsPaused" to false,
+                "IsMuted" to false,
+                "VolumeLevel" to 100,
+                "PositionTicks" to 0L,
+                "RepeatMode" to "RepeatNone",
+                "PlaybackOrder" to "Default",
+                "SubtitleStreamIndex" to -1,
+                "AudioStreamIndex" to -1,
+                "PlayMethod" to "DirectPlay"
+            ),
+            "AdditionalUsers" to emptyList<String>(),
+            "Capabilities" to mapOf(
+                "PlayableMediaTypes" to listOf("Audio", "Video"),
+                "SupportedCommands" to emptyList<String>(),
+                "SupportsMediaControl" to true,
+                "SupportsContentUploading" to false,
+                "SupportsPersistentIdentifier" to true
+            ),
+            "RemoteEndPoint" to (remoteIp ?: "127.0.0.1"),
+            "PlayableMediaTypes" to listOf("Audio", "Video"),
+            "Id" to defaultSessionId,
+            "UserId" to defaultUserId,
+            "UserName" to username,
+            "Client" to (clientInfo["client"]?.takeIf { it.isNotBlank() } ?: "Infuse"),
+            "LastActivityDate" to isoNow,
+            "LastPlaybackCheckIn" to isoNow,
+            "DeviceName" to (clientInfo["device"]?.takeIf { it.isNotBlank() } ?: "Client Device"),
+            "DeviceType" to (clientInfo["device"]?.takeIf { it.isNotBlank() } ?: "Client Device"),
+            "NowPlayingQueue" to emptyList<String>(),
+            "NowPlayingQueueFullItems" to emptyList<String>(),
+            "DeviceId" to (clientInfo["deviceid"]?.takeIf { it.isNotBlank() } ?: "nox_device_1"),
+            "ApplicationVersion" to (clientInfo["version"]?.takeIf { it.isNotBlank() } ?: "1.0.0"),
+            "IsActive" to true,
+            "SupportsMediaControl" to true,
+            "SupportsRemoteControl" to true,
+            "HasCustomDeviceName" to false,
+            "ServerId" to serverId,
+            "SupportedCommands" to emptyList<String>(),
+            "HasCustomTheme" to false
+        )
+    }
+
+    private fun handleAuthenticateByName(
+        session: IHTTPSession,
+        params: Map<String, String>,
+        headers: Map<String, String> = emptyMap()
+    ): Response {
         var requestedUsername = defaultUserName
         try {
             val map = HashMap<String, String>()
@@ -1066,40 +1177,13 @@ class JellyfinBridge(
         val paramUser = getParam(params, "Username", "username")
         if (paramUser.isNotBlank()) requestedUsername = paramUser
 
-        val isoNow = getIsoTimestamp()
-        val userObj = buildUserDto(requestedUsername)
-
-        val sessionObj = mapOf(
-            "PlayState" to mapOf(
-                "CanSeek" to true,
-                "IsPaused" to false,
-                "IsMuted" to false,
-                "VolumeLevel" to 100,
-                "PositionTicks" to 0L,
-                "RepeatMode" to "RepeatNone",
-                "SubtitleStreamIndex" to -1,
-                "AudioStreamIndex" to -1
-            ),
-            "AdditionalUsers" to emptyList<String>(),
-            "RemoteEndPoint" to (session.remoteIpAddress ?: "127.0.0.1"),
-            "Id" to defaultSessionId,
-            "UserId" to defaultUserId,
-            "UserName" to requestedUsername,
-            "Client" to "Infuse",
-            "LastActivityDate" to isoNow,
-            "DeviceName" to "Client Device",
-            "DeviceId" to "nox_device_1",
-            "ApplicationVersion" to "1.0.0",
-            "IsActive" to true,
-            "SupportsMediaControl" to true,
-            "SupportsRemoteControl" to true,
-            "NowPlayingItem" to null,
-            "HasCustomTheme" to false
-        )
-
         val authResult = mapOf(
-            "User" to userObj,
-            "SessionInfo" to sessionObj,
+            "User" to buildUserDto(requestedUsername),
+            "SessionInfo" to buildSessionInfo(
+                requestedUsername,
+                session.remoteIpAddress,
+                parseClientAuthHeader(headers)
+            ),
             "AccessToken" to accessToken,
             "ServerId" to serverId
         )
