@@ -1640,6 +1640,7 @@ class VirtualStreamSession:
         self.total_to_read = max(0, end_byte - start_byte + 1)
         self.bytes_read = 0
         self.chunk_deque: deque = deque()
+        self.chunk_deque_bytes: int = 0
         self.current_partial: Optional[bytes] = None
         self.current_partial_offset: int = 0
         # Pipeline buffer: Probes capped at 2MB; 32-bit devices capped to 4-6MB to eliminate Large Object Space (LOS) GC pauses;
@@ -1787,7 +1788,7 @@ class VirtualStreamSession:
                 for t_idx in range(1, total_tasks):
                     if self._closed:
                         break
-                    while self.queue.qsize() > 0 and not self._closed:
+                    while (self.queue.qsize() > 0 or self.chunk_deque_bytes > 0) and not self._closed:
                         await asyncio.sleep(0.04)
                     if self._closed:
                         break
@@ -1860,8 +1861,12 @@ class VirtualStreamSession:
 
                 # 1. Fill available worker slots up to effective_max_in_flight
                 while next_task_idx < total_tasks and len(active_tasks_map) < effective_max_in_flight and not self._closed:
-                    # Flow control: pause scheduling if queue + completed chunks reaches pipeline limit
-                    if (self.queue.qsize() + len(completed_chunks)) >= self.queue.maxsize:
+                    # Flow control (byte-based window): queue + completed + deque +
+                    # partial must stay within the pipeline limit. The deque was
+                    # previously uncounted, so buffered RAM could grow unbounded.
+                    deque_chunks = (self.chunk_deque_bytes + (1024 * 1024) - 1) // (1024 * 1024)
+                    buffered_chunks = self.queue.qsize() + len(completed_chunks) + deque_chunks + (1 if self.current_partial else 0)
+                    if buffered_chunks >= self.queue.maxsize:
                         break
                     t_idx = next_task_idx
                     t_info = self.tasks[t_idx]
@@ -1936,6 +1941,20 @@ class VirtualStreamSession:
             self.active_tasks.clear()
             await self.queue.put(None)
 
+    def _drain_queue_into_deque(self, max_deque_bytes: int):
+        # Move at most enough queued chunks to cover one read (+1 chunk slack).
+        # Draining the whole queue here is what made chunk_deque unbounded:
+        # queue refilled while the deque kept growing whenever download
+        # outran playback.
+        while not self.queue.empty() and self.chunk_deque_bytes < max_deque_bytes:
+            item = self.queue.get_nowait()
+            if item is None:
+                self._eof = True
+                break
+            if item:
+                self.chunk_deque.append(item)
+                self.chunk_deque_bytes += len(item)
+
     async def read_bytes(self, max_bytes: int) -> bytes:
         self._is_reading = True
         self._last_active = time.time()
@@ -1944,14 +1963,9 @@ class VirtualStreamSession:
                 self._has_logged_first_read = True
                 _log_stream(f"Stream[{self.stream_id[:8]}]: First read_bytes from player (max_bytes={max_bytes})")
 
-            # Drain all items already queued into chunk_deque
-            while not self.queue.empty():
-                item = self.queue.get_nowait()
-                if item is None:
-                    self._eof = True
-                    break
-                if item:
-                    self.chunk_deque.append(item)
+            # Drain only enough queued items to cover this read (+1 chunk slack)
+            drain_limit = max_bytes + (1024 * 1024)
+            self._drain_queue_into_deque(drain_limit)
 
             # If buffer is empty and stream is active, wait for the incoming chunk
             if not self.chunk_deque and self.current_partial is None and not self._closed and not self._eof:
@@ -1967,14 +1981,10 @@ class VirtualStreamSession:
                         self._eof = True
                     elif item:
                         self.chunk_deque.append(item)
-                        # Drain any additional items that completed in the meantime
-                        while not self.queue.empty():
-                            extra = self.queue.get_nowait()
-                            if extra is None:
-                                self._eof = True
-                                break
-                            if extra:
-                                self.chunk_deque.append(extra)
+                        self.chunk_deque_bytes += len(item)
+                        # Drain any additional items that completed in the meantime,
+                        # still bounded by this read's drain limit
+                        self._drain_queue_into_deque(drain_limit)
                 except asyncio.TimeoutError:
                     self._stall_count += 1
                     self._stall_total_ms += int((time.time() - t_wait) * 1000)
@@ -2012,10 +2022,12 @@ class VirtualStreamSession:
                 needed = max_bytes - collected
                 if len(head) <= needed:
                     parts.append(self.chunk_deque.popleft())
+                    self.chunk_deque_bytes -= len(head)
                     collected += len(head)
                 else:
                     parts.append(head[:needed])
                     self.current_partial = self.chunk_deque.popleft()
+                    self.chunk_deque_bytes -= len(head)
                     self.current_partial_offset = needed
                     collected += needed
                     break
@@ -2048,7 +2060,7 @@ class VirtualStreamSession:
             if end_reason == "open":
                 end_reason = "complete" if self.bytes_read >= self.total_to_read else "client_disconnect"
             duration_ms = int((time.time() - self._created_at) * 1000)
-            _log_stream(f"Stream[{self.stream_id[:8]}]: Closed. Delivered {self.bytes_read / (1024*1024):.2f} MB of {self.total_to_read / (1024*1024):.2f} MB ({pct:.1f}%) promised={self.total_to_read} delivered={self.bytes_read} duration={duration_ms}ms first_byte={self._first_byte_ms}ms stalls={self._stall_count}/{self._stall_total_ms}ms end_reason={end_reason} deque_chunks={len(self.chunk_deque)} queue={self.queue.qsize()}")
+            _log_stream(f"Stream[{self.stream_id[:8]}]: Closed. Delivered {self.bytes_read / (1024*1024):.2f} MB of {self.total_to_read / (1024*1024):.2f} MB ({pct:.1f}%) promised={self.total_to_read} delivered={self.bytes_read} duration={duration_ms}ms first_byte={self._first_byte_ms}ms stalls={self._stall_count}/{self._stall_total_ms}ms end_reason={end_reason} deque_chunks={len(self.chunk_deque)} deque_bytes={self.chunk_deque_bytes} queue={self.queue.qsize()}")
             self._closed = True
             self._eof = True
             if self.prefetch_task and not self.prefetch_task.done():
@@ -2058,6 +2070,7 @@ class VirtualStreamSession:
                     t.cancel()
             self.active_tasks.clear()
             self.chunk_deque.clear()
+            self.chunk_deque_bytes = 0
             self.current_partial = None
             self.current_partial_offset = 0
             while not self.queue.empty():
