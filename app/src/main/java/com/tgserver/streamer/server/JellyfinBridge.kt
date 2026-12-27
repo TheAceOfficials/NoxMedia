@@ -686,7 +686,16 @@ class JellyfinBridge(
                 "<redacted>"
             } else value
         }
-        StreamLog.i(TAG, "[$method] $cleanUri params=$safeParams (from ${session.remoteIpAddress ?: "unknown"}) [isInfuse=$isInfuse]")
+        val authScheme = when {
+            (headers["authorization"] ?: headers["Authorization"] ?: "")
+                .startsWith("MediaBrowser", ignoreCase = true) -> "MediaBrowser"
+            headers.containsKey("x-emby-authorization") || headers.containsKey("X-Emby-Authorization") -> "X-Emby-Authorization"
+            headers.containsKey("x-emby-token") || headers.containsKey("X-Emby-Token") -> "X-Emby-Token"
+            params.keys.any { it.equals("api_key", ignoreCase = true) } -> "api_key"
+            params.keys.any { it.equals("ApiKey", ignoreCase = false) } -> "ApiKey"
+            else -> "none"
+        }
+        StreamLog.i(TAG, "[$method] $cleanUri params=$safeParams (from ${session.remoteIpAddress ?: "unknown"}) [isInfuse=$isInfuse auth=$authScheme]")
 
         val response = try {
             when {
@@ -1063,9 +1072,48 @@ class JellyfinBridge(
                 lowerUri.startsWith("/environment") -> {
                     jsonResponse(mapOf("Path" to "/media"))
                 }
+                lowerUri.startsWith("/auth/keys") -> {
+                    if (method == Method.GET) jsonResponse(emptyList<Any>()) else noContentResponse()
+                }
+                lowerUri.startsWith("/userplayeditems") || lowerUri.startsWith("/userfavoriteitems") -> {
+                    val itemId = cleanUri.substringAfterLast("/")
+                    jsonResponse(
+                        mapOf(
+                            "ItemId" to itemId,
+                            "Played" to lowerUri.startsWith("/userplayeditems"),
+                            "IsFavorite" to lowerUri.startsWith("/userfavoriteitems"),
+                            "PlayCount" to 0,
+                            "PlaybackPositionTicks" to 0L,
+                            "LastPlayedDate" to getIsoTimestamp()
+                        )
+                    )
+                }
+                lowerUri.startsWith("/mediasegments") -> {
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
+                lowerUri.startsWith("/hints") -> {
+                    jsonResponse(mapOf("SearchHints" to emptyList<Any>(), "TotalRecordCount" to 0))
+                }
+                lowerUri.startsWith("/suggestions") || lowerUri.startsWith("/channels") ||
+                        lowerUri.startsWith("/trailers") -> {
+                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                }
 
                 else -> {
-                    jsonResponse(mapOf("Items" to emptyList<Any>(), "TotalRecordCount" to 0, "StartIndex" to 0))
+                    // Unknown Jellyfin route: answer like a real server
+                    // (404 ProblemDetails) instead of a 200 Items object,
+                    // which strict clients surface as "Unexpected server
+                    // response" when they expected a different shape.
+                    StreamLog.w(TAG, "Unknown Jellyfin route: [$method] $cleanUri")
+                    jsonResponse(
+                        mapOf(
+                            "type" to "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+                            "title" to "Not Found",
+                            "status" to 404,
+                            "detail" to "No route matches $cleanUri"
+                        ),
+                        Response.Status.NOT_FOUND
+                    )
                 }
             }
         } catch (e: Exception) {
@@ -1074,7 +1122,7 @@ class JellyfinBridge(
         }
         // One-line outcome so a failed client connect shows exactly which
         // endpoint was hit last and what the bridge answered.
-        StreamLog.i(TAG, "[$method] $cleanUri -> ${response.status.requestStatus}")
+        StreamLog.i(TAG, "[$method] $cleanUri -> ${response.status.requestStatus} ${response.mimeType ?: "no-content-type"}")
         return response
     }
 
