@@ -40,7 +40,8 @@ compose.desktop {
 
             linux {
                 debMaintainer = "TheAceOfficials"
-                menuCategory = "Network"
+                menuGroup = "Network"
+                appCategory = "Network"
                 shortcut = true
             }
         }
