@@ -37,6 +37,21 @@ compose.desktop {
             packageVersion = "1.5.0"
             description = "NoxMedia desktop media server (Windows, macOS, Linux)"
             vendor = "TheAceOfficials"
+
+            linux {
+                packageName = "noxmedia"
+                debMaintainer = "TheAceOfficials"
+                menuCategory = "Network"
+                shortcut = true
+                appCategory = "Network"
+            }
+            windows {
+                shortcut = true
+                menu = true
+            }
+            macOS {
+                bundleID = "com.tgserver.streamer.desktop"
+            }
         }
     }
 }
