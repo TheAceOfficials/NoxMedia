@@ -62,6 +62,28 @@ By interfacing directly with Telegram's content delivery network through an embe
 
 ---
 
+## Desktop App (Windows, macOS, Linux)
+
+A desktop port is in development in this same repository under
+[`apps/desktop`](apps/desktop/README.md), built with Compose Desktop.
+Phase 1 provides the app shell, OS-appropriate data directories, persisted
+settings and the shared Python bridge running as a sidecar process with
+start/stop and health check. The Jellyfin/Stremio server layer, Telegram
+login UI and installers (MSI, DMG, DEB/AppImage) follow in later phases;
+the Android app above remains the stable release.
+
+Run it from source with JDK 17+ and Python 3.11+
+(`pip install pyrogram tgcrypto`):
+
+```bash
+./gradlew :apps:desktop:run        # macOS / Linux
+gradlew.bat :apps:desktop:run      # Windows
+```
+
+See the [desktop README](apps/desktop/README.md) and the
+[docs page](https://theaceofficials.github.io/NoxMedia/guide/desktop) for
+details and the roadmap.
+
 ## Community & Support
 
 Join the official **[r/NoxMedia Subreddit](https://www.reddit.com/r/NoxMedia/s/z2jwRxwK7v)** to ask questions, share setups, request features, and connect with other users.

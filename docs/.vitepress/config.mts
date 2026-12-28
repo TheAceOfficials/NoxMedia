@@ -49,7 +49,8 @@ export default defineConfig({
           items: [
             { text: 'NoxMedia - Nuvio', link: '/guide/getting-started#nuvio' },
             { text: 'NoxMedia - Jellyfin (Apple)', link: '/guide/getting-started#jellyfin-bridge' },
-            { text: 'Native Apps (Coming Soon)', link: '/guide/getting-started#native-apps' }
+            { text: 'Native Apps (Coming Soon)', link: '/guide/getting-started#native-apps' },
+            { text: 'Desktop App (Windows/macOS/Linux)', link: '/guide/desktop' }
           ]
         },
         {
