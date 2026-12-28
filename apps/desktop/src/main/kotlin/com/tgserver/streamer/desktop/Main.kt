@@ -164,7 +164,13 @@ private fun DesktopApp() {
                 DesktopStore.account.username = result.str("username")
                 DesktopStore.save()
                 "$action successful. Logged in as " +
-                    DesktopStore.account.firstName.ifBlank { "Telegram user" } + "."
+                    DesktopStore.account.firstName.ifBlank { "Telegram user" } +
+                    if (DesktopStore.account.channels.isEmpty()) {
+                        ". Go to Settings > Sync and tap Restore from sync " +
+                            "to bring your channels and library from your phone."
+                    } else {
+                        "."
+                    }
             }
             "2fa_required" ->
                 "Two-step verification is on: enter your 2FA password below and tap Verify password."
@@ -192,6 +198,86 @@ private fun DesktopApp() {
                 result
             }
         }
+    }
+
+    fun syncUpload(auto: Boolean = false) {
+        if (!DesktopStore.isLoggedIn()) {
+            if (!auto) {
+                status = "Error: log in to Telegram first, then sync."
+                statusIsError = true
+            }
+            return
+        }
+        runInBackground(if (auto) "Auto-syncing" else "Syncing to Telegram") {
+            ensureSidecar().ifBlank {
+                val file = DesktopSync.writePayloadFile(settings)
+                val params = sidecar.authParams().apply {
+                    addProperty("filePath", file.absolutePath)
+                    addProperty(
+                        "caption",
+                        "#NoxMediaBackup NoxMedia sync from " +
+                            DesktopSync.deviceName() + " - " +
+                            "${DesktopStore.account.channels.size} channels, " +
+                            "${DesktopStore.account.items.size} items",
+                    )
+                    addProperty("destination", "me")
+                }
+                val result = sidecar.call("upload_backup", params, timeoutSeconds = 90)
+                if (result.str("status") == "success") {
+                    settings = settings.copy(
+                        lastSyncAt = System.currentTimeMillis(),
+                    ).also { it.save() }
+                    "Synced to Telegram Saved Messages: " +
+                        "${DesktopStore.account.channels.size} channels, " +
+                        "${DesktopStore.account.items.size} library items. " +
+                        "Your phone will pick this up on its next sync."
+                } else {
+                    "Error: " + result.str("error", "Sync upload failed")
+                }
+            }
+        }
+    }
+
+    fun syncRestore() {
+        if (!DesktopStore.isLoggedIn()) {
+            status = "Error: log in to Telegram first, then restore."
+            statusIsError = true
+            return
+        }
+        runInBackground("Restoring from sync") {
+            ensureSidecar().ifBlank {
+                DesktopSync.writePreRestoreBackup(settings)
+                val target = java.io.File(
+                    AppPaths.dataDir, "noxmedia_sync_download.json",
+                )
+                val params = sidecar.authParams().apply {
+                    addProperty("filePath", target.absolutePath)
+                    addProperty("source", "me")
+                    addProperty("minTimestamp", 0)
+                }
+                val result = sidecar.call("fetch_backup", params, timeoutSeconds = 90)
+                when (result.str("status")) {
+                    "success" -> {
+                        val outcome = DesktopSync.applyPayload(
+                            target.readText(), settings,
+                        )
+                        settings = outcome.settings.copy(
+                            lastSyncAt = System.currentTimeMillis(),
+                        ).also { it.save() }
+                        outcome.message +
+                            " Restart the server to apply synced port/sessions."
+                    }
+                    "not_found" ->
+                        "Error: no sync backup found in Saved Messages yet. " +
+                            "Open NoxMedia on your phone and run a backup/sync first."
+                    else -> "Error: " + result.str("error", "Restore failed")
+                }
+            }
+        }
+    }
+
+    fun maybeAutoSync() {
+        if (settings.autoSync && DesktopStore.isLoggedIn()) syncUpload(auto = true)
     }
 
     val serverRunning = sidecarState == SidecarState.RUNNING
@@ -401,6 +487,7 @@ private fun DesktopApp() {
                                             }
                                             DesktopStore.save()
                                             channelText = ""
+                                            maybeAutoSync()
                                             "Channel added: ${channel.title} (${channel.id})"
                                         }
                                     }
@@ -452,6 +539,7 @@ private fun DesktopApp() {
                                             ) break
                                             offsetId = lastMsgId
                                         }
+                                        maybeAutoSync()
                                         "Scan complete: ${channel.title}, " +
                                             "${DesktopStore.account.items.count {
                                                 it.channelId == channel.id
@@ -468,9 +556,15 @@ private fun DesktopApp() {
 
                         Page.SETTINGS -> SettingsPage(
                             settings = settings,
+                            busy = busy,
+                            loggedIn = DesktopStore.isLoggedIn(),
+                            channelCount = account.channels.size,
+                            itemCount = account.items.size,
                             onSettings = { updated ->
                                 settings = updated.also { it.save() }
                             },
+                            onSyncUpload = { syncUpload() },
+                            onSyncRestore = { syncRestore() },
                         )
 
                         Page.LOGS -> LogsPage(
@@ -1246,9 +1340,95 @@ private fun ChannelsPage(
 @Composable
 private fun SettingsPage(
     settings: DesktopSettings,
+    busy: Boolean,
+    loggedIn: Boolean,
+    channelCount: Int,
+    itemCount: Int,
     onSettings: (DesktopSettings) -> Unit,
+    onSyncUpload: () -> Unit,
+    onSyncRestore: () -> Unit,
 ) {
     var portText by remember(settings.port) { mutableStateOf(settings.port.toString()) }
+    var restoreArmed by remember { mutableStateOf(false) }
+
+    NoxCard(modifier = Modifier.fillMaxWidth()) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            SectionTitle(
+                "Sync across devices",
+                "Channels, library and portable settings sync through your " +
+                    "own Telegram Saved Messages. Your session and API keys " +
+                    "never sync - every device logs in on its own.",
+            )
+            Text(
+                when {
+                    !loggedIn ->
+                        "Log in to Telegram on the Dashboard first."
+                    settings.lastSyncAt > 0L ->
+                        "Last synced: " + java.text.SimpleDateFormat(
+                            "d MMM, h:mm a", java.util.Locale.getDefault(),
+                        ).format(java.util.Date(settings.lastSyncAt)) +
+                            " - $channelCount channels, $itemCount items here."
+                    else ->
+                        "Not synced yet on this computer - " +
+                            "$channelCount channels, $itemCount items here."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = NoxColors.TextSecondary,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Auto-sync",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        "Upload after adding a channel or finishing a scan.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NoxColors.TextTertiary,
+                    )
+                }
+                Switch(
+                    checked = settings.autoSync,
+                    onCheckedChange = {
+                        onSettings(settings.copy(autoSync = it))
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = NoxColors.Background,
+                        checkedTrackColor = NoxColors.Purple,
+                        uncheckedThumbColor = NoxColors.Silver,
+                        uncheckedTrackColor = NoxColors.CardActive,
+                        uncheckedBorderColor = NoxColors.BorderSilver,
+                    ),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PrimaryButton(
+                    text = "Sync now",
+                    enabled = !busy && loggedIn,
+                    onClick = onSyncUpload,
+                )
+                SecondaryButton(
+                    text = if (restoreArmed) {
+                        "Tap again to restore (merges, keeps local)"
+                    } else {
+                        "Restore from sync"
+                    },
+                    enabled = !busy && loggedIn,
+                    onClick = {
+                        if (restoreArmed) {
+                            restoreArmed = false
+                            onSyncRestore()
+                        } else {
+                            restoreArmed = true
+                        }
+                    },
+                )
+            }
+        }
+    }
 
     NoxCard(modifier = Modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
