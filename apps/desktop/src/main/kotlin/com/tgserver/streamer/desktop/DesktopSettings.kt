@@ -12,6 +12,8 @@ data class DesktopSettings(
     val sessionCount: Int = 6,
     val pythonCommand: String = AppPaths.defaultPythonCommand(),
     val bridgeDir: String = AppPaths.detectBridgeDir()?.absolutePath.orEmpty(),
+    val autoSync: Boolean = true,
+    val lastSyncAt: Long = 0L,
 ) {
     fun save() {
         AppPaths.ensureDirectories()
@@ -20,6 +22,8 @@ data class DesktopSettings(
         props.setProperty("sessionCount", sessionCount.toString())
         props.setProperty("pythonCommand", pythonCommand)
         props.setProperty("bridgeDir", bridgeDir)
+        props.setProperty("autoSync", autoSync.toString())
+        props.setProperty("lastSyncAt", lastSyncAt.toString())
         AppPaths.settingsFile.outputStream().use { out ->
             props.store(out, "NoxMedia Desktop settings")
         }
@@ -42,6 +46,10 @@ data class DesktopSettings(
                     ?.takeIf { it.isNotBlank() } ?: defaults.pythonCommand,
                 bridgeDir = props.getProperty("bridgeDir")
                     ?.takeIf { it.isNotBlank() } ?: defaults.bridgeDir,
+                autoSync = props.getProperty("autoSync")?.toBooleanStrictOrNull()
+                    ?: defaults.autoSync,
+                lastSyncAt = props.getProperty("lastSyncAt")?.toLongOrNull()
+                    ?: defaults.lastSyncAt,
             )
         }
     }

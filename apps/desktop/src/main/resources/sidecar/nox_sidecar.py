@@ -261,6 +261,28 @@ def method_close_stream(params):
     return {"ok": True}
 
 
+def method_upload_backup(params):
+    bridge = _require_bridge()
+    api_id, api_hash, session = _auth_args(params)
+    return _parse_bridge_json(bridge.upload_backup_file(
+        api_id, api_hash, session,
+        _s(params, "filePath", "file_path"),
+        _s(params, "caption", default="#NoxMediaBackup"),
+        _s(params, "destination", default="me") or "me",
+    ))
+
+
+def method_fetch_backup(params):
+    bridge = _require_bridge()
+    api_id, api_hash, session = _auth_args(params)
+    return _parse_bridge_json(bridge.fetch_latest_backup_file(
+        api_id, api_hash, session,
+        _s(params, "filePath", "file_path"),
+        _s(params, "source", default="me") or "me",
+        _i(params, "minTimestamp", "min_timestamp"),
+    ))
+
+
 METHODS = {
     "ping": method_ping,
     "configure": method_configure,
@@ -275,6 +297,8 @@ METHODS = {
     "create_stream": method_create_stream,
     "read_stream_chunk": method_read_stream_chunk,
     "close_stream": method_close_stream,
+    "upload_backup": method_upload_backup,
+    "fetch_backup": method_fetch_backup,
 }
 
 
