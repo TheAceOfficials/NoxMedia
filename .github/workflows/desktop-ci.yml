@@ -1,0 +1,58 @@
+# NoxMedia Desktop CI — save this file as .github/workflows/desktop-ci.yml
+# (Muse's GitHub App cannot push workflow files, so this one file has to be
+# added manually. It builds the desktop app on Windows, macOS and Linux
+# whenever desktop code changes on beta, and smoke-tests the Python sidecar.)
+name: Desktop CI
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - "apps/desktop/**"
+      - "settings.gradle.kts"
+      - "build.gradle.kts"
+      - "gradle/libs.versions.toml"
+      - ".github/workflows/desktop-ci.yml"
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "settings.gradle.kts"
+      - "build.gradle.kts"
+      - "gradle/libs.versions.toml"
+      - ".github/workflows/desktop-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Compile desktop app
+        shell: bash
+        run: ./gradlew :apps:desktop:compileKotlin --stacktrace
+
+      - name: Sidecar smoke test (ping + shutdown)
+        shell: bash
+        run: |
+          printf '%s\n' \
+            '{"id":1,"method":"ping","params":{}}' \
+            '{"id":2,"method":"shutdown","params":{}}' \
+            | python apps/desktop/src/main/resources/sidecar/nox_sidecar.py \
+                --bridge-dir app/src/main/python
