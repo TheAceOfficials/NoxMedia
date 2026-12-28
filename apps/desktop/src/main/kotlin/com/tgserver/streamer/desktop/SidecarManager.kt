@@ -58,6 +58,28 @@ class SidecarManager(
         return target
     }
 
+    /**
+     * Extracts the bundled Python bridge (/bridge resources, copied from
+     * app/src/main/python at build time) into sidecarDir/bridge and
+     * returns that directory, or null when the resources are missing
+     * (for example an older build without the bridge bundle).
+     */
+    private fun extractBundledBridge(): File? {
+        AppPaths.ensureDirectories()
+        val bridgeDir = File(AppPaths.sidecarDir, "bridge")
+        bridgeDir.mkdirs()
+        for (name in listOf("tg_bridge.py", "media_parser.py")) {
+            val resource = javaClass.getResourceAsStream("/bridge/$name")
+                ?: return null
+            resource.use { input ->
+                File(bridgeDir, name).outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+        return bridgeDir
+    }
+
     fun start(settings: DesktopSettings): String {
         if (state == SidecarState.RUNNING || state == SidecarState.STARTING) {
             return "Sidecar is already running"
@@ -70,8 +92,13 @@ class SidecarManager(
                 "-u",
                 script.absolutePath,
             )
-            if (settings.bridgeDir.isNotBlank()) {
-                command += listOf("--bridge-dir", settings.bridgeDir)
+            val bridgeDir = settings.bridgeDir.takeIf { it.isNotBlank() }
+                ?: extractBundledBridge()?.absolutePath
+            if (bridgeDir != null) {
+                command += listOf("--bridge-dir", bridgeDir)
+            } else {
+                onLog("Bundled Python bridge resources not found; " +
+                    "set the bridge directory in settings")
             }
             onLog("Starting sidecar: ${command.joinToString(" ")}")
             val proc = ProcessBuilder(command)
