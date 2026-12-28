@@ -6,6 +6,31 @@ NoxMedia is designed to run silently in the background as an always-available ho
 
 ## True Cloud Sync
 
+### Phone and desktop stay in sync
+
+NoxMedia syncs between your phone and the desktop app (Windows, macOS,
+Linux) through your own Telegram account - no extra server, no extra
+account. The latest sync snapshot lives in your Telegram **Saved
+Messages** as a `#NoxMediaBackup` file, and only the newest one is kept.
+
+**What syncs:** your channels, the scanned library, and portable
+settings (server port, parallel stream sessions, buffer/cache sizes).
+
+**What never syncs:** your Telegram session, API hash, and API keys.
+Every device logs in on its own; after login, restore brings your
+channels and library over in seconds.
+
+- **On the phone:** Settings > Backup & Sync - auto-backup uploads on
+  changes, and a fresh login restores silently.
+- **On desktop:** Settings > Sync across devices - **Sync now** uploads,
+  **Restore from sync** merges the latest snapshot in (local channels
+  and items are kept, never deleted), and auto-sync uploads after you
+  add a channel or finish a scan.
+
+Conflicts resolve simply: channels and library items merge as a union,
+and portable settings follow the newest snapshot.
+
+
 Whether you watch on an Apple TV in your living room, an iPad in bed, or your computer via Nuvio, NoxMedia keeps your viewing session unified:
 
 - **Resume Playback**: Pause on Infuse or Vesper on Apple TV, resume at the exact second on your phone or desktop via Nuvio.

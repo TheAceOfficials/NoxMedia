@@ -137,3 +137,14 @@ run's **Artifacts** section on the Actions tab.
 2. Bundle a Python runtime with Pyrogram so no system Python is needed.
 3. Signing and notarization, tray icon, autostart and auto-update.
 4. Metadata enrichment (posters, ratings) on desktop.
+
+
+## Sync across devices
+
+Desktop syncs with the Android app through your own Telegram Saved
+Messages (`#NoxMediaBackup`, newest snapshot only). Channels, the
+scanned library and portable settings (port, parallel sessions) sync;
+your Telegram session, API hash and API keys never do - log in on each
+device, then use **Settings > Sync across devices > Restore from sync**
+on a new computer, and **Sync now** (or auto-sync after scans) to push
+changes back to your phone.

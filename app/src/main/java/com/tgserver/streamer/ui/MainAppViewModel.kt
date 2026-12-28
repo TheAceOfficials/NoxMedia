@@ -1897,9 +1897,6 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             put("hideCamTs", cfg.hideCamTs)
             put("remotePublicUrl", cfg.remotePublicUrl)
             put("customPosterUrl", cfg.customPosterUrl)
-            put("customPosterApiKey", cfg.customPosterApiKey)
-            put("tmdbApiKey", cfg.tmdbApiKey)
-            put("tvdbApiKey", cfg.tvdbApiKey)
             put("autoScanNewContent", cfg.autoScanNewContent)
             put("replaceSameQuality", cfg.replaceSameQuality)
             put("skipExactDuplicates", cfg.skipExactDuplicates)
@@ -1907,10 +1904,12 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             put("autoBackupIntervalHours", cfg.autoBackupIntervalHours)
             put("animeMetadataPreference", cfg.animeMetadataPreference)
             put("cloudSyncLibrary", cfg.cloudSyncLibrary)
+            put("port", cfg.port)
+            put("streamSessionCount", cfg.streamSessionCount)
+            put("bufferPipelineMb", cfg.bufferPipelineMb)
+            put("diskCacheMb", cfg.diskCacheMb)
             put("backupDestination", cfg.backupDestination)
             put("aiProvider", cfg.aiProvider)
-            put("geminiApiKey", cfg.geminiApiKey)
-            put("openRouterApiKey", cfg.openRouterApiKey)
             val lifetimeTrafficBytes = com.tgserver.streamer.server.StreamTrafficStats.getLifetimeBytes()
             put("lifetimeTrafficBytes", lifetimeTrafficBytes)
         }
@@ -1975,6 +1974,10 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                     animeMetadataPreference = settingsObj.optString("animeMetadataPreference", cur.animeMetadataPreference),
                     backupDestination = rawDest,
                     cloudSyncLibrary = settingsObj.optBoolean("cloudSyncLibrary", cur.cloudSyncLibrary),
+                    port = settingsObj.optInt("port", cur.port).takeIf { it in 1024..65535 } ?: cur.port,
+                    streamSessionCount = settingsObj.optInt("streamSessionCount", cur.streamSessionCount).coerceIn(3, 8),
+                    bufferPipelineMb = settingsObj.optInt("bufferPipelineMb", cur.bufferPipelineMb),
+                    diskCacheMb = settingsObj.optInt("diskCacheMb", cur.diskCacheMb),
                     aiProvider = settingsObj.optString("aiProvider", cur.aiProvider),
                     geminiApiKey = settingsObj.optString("geminiApiKey", cur.geminiApiKey),
                     openRouterApiKey = settingsObj.optString("openRouterApiKey", cur.openRouterApiKey)
