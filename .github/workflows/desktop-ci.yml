@@ -1,7 +1,11 @@
-# NoxMedia Desktop CI — save this file as .github/workflows/desktop-ci.yml
-# (Muse's GitHub App cannot push workflow files, so this one file has to be
-# added manually. It builds the desktop app on Windows, macOS and Linux
-# whenever desktop code changes on beta, and smoke-tests the Python sidecar.)
+# NoxMedia Desktop CI + packaging — save this file as
+# .github/workflows/desktop-ci.yml (replacing the current one).
+# Muse's GitHub App cannot push workflow files, so this one file has to be
+# applied manually by Shahid. It keeps the existing compile + sidecar
+# smoke test, and additionally builds a native package on each OS
+# (Linux .deb, Windows .msi, macOS .dmg) and uploads it as a downloadable
+# GitHub Actions artifact. After applying it, download packages from:
+# GitHub repo -> Actions -> Desktop CI -> latest run -> Artifacts.
 name: Desktop CI
 
 on:
@@ -9,6 +13,7 @@ on:
     branches: [beta]
     paths:
       - "apps/desktop/**"
+      - "app/src/main/python/**"
       - "settings.gradle.kts"
       - "build.gradle.kts"
       - "gradle/libs.versions.toml"
@@ -16,6 +21,7 @@ on:
   pull_request:
     paths:
       - "apps/desktop/**"
+      - "app/src/main/python/**"
       - "settings.gradle.kts"
       - "build.gradle.kts"
       - "gradle/libs.versions.toml"
@@ -29,7 +35,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - os: ubuntu-latest
+            packageTask: packageDeb
+            artifactName: noxmedia-linux-deb
+            artifactPath: apps/desktop/build/compose/binaries/main/deb/*.deb
+          - os: windows-latest
+            packageTask: packageMsi
+            artifactName: noxmedia-windows-msi
+            artifactPath: apps/desktop/build/compose/binaries/main/msi/*.msi
+          - os: macos-latest
+            packageTask: packageDmg
+            artifactName: noxmedia-macos-dmg
+            artifactPath: apps/desktop/build/compose/binaries/main/dmg/*.dmg
     steps:
       - uses: actions/checkout@v4
 
@@ -56,3 +74,21 @@ jobs:
             '{"id":2,"method":"shutdown","params":{}}' \
             | python apps/desktop/src/main/resources/sidecar/nox_sidecar.py \
                 --bridge-dir app/src/main/python
+
+      # Native packaging is best-effort per OS (WiX on Windows, dpkg
+      # tooling on Linux): a packaging failure must not hide a compile
+      # failure above, so it runs after the checks and only on beta
+      # pushes / manual runs, not on pull requests.
+      - name: Build native package (${{ matrix.packageTask }})
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: ./gradlew :apps:desktop:${{ matrix.packageTask }} --stacktrace
+
+      - name: Upload package artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifactName }}
+          path: ${{ matrix.artifactPath }}
+          if-no-files-found: error
+          retention-days: 30
