@@ -13,6 +13,7 @@ kotlin {
 dependencies {
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
+    implementation(libs.gson)
 }
 
 // Bundle the shared Python bridge (the same files the Android app ships

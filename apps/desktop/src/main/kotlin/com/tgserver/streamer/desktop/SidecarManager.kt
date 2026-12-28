@@ -1,5 +1,8 @@
 package com.tgserver.streamer.desktop
 
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -191,6 +194,37 @@ class SidecarManager(
         return pendingRequest.response ?: error("Sidecar closed the connection")
     }
 
+    /**
+     * Typed JSON-RPC call: sends [params] and returns the result object.
+     * Throws with the sidecar's error message when the call fails, so
+     * bridge errors (including a missing Pyrogram install) surface in
+     * the UI instead of being swallowed.
+     */
+    fun call(
+        method: String,
+        params: JsonObject = JsonObject(),
+        timeoutSeconds: Long = 60,
+    ): JsonObject {
+        val raw = request(method, GSON.toJson(params), timeoutSeconds)
+        val envelope = JsonParser.parseString(raw).asJsonObject
+        envelope.get("error")?.takeIf { !it.isJsonNull }?.let {
+            error(it.asString)
+        }
+        val result = envelope.get("result")
+        return if (result != null && result.isJsonObject) {
+            result.asJsonObject
+        } else {
+            JsonObject().apply { add("value", result) }
+        }
+    }
+
+    /** Auth params shared by most bridge calls. Never logged. */
+    fun authParams(): JsonObject = JsonObject().apply {
+        addProperty("apiId", DesktopStore.account.apiId)
+        addProperty("apiHash", DesktopStore.account.apiHash)
+        addProperty("session", DesktopStore.sessionString())
+    }
+
     fun configure(settings: DesktopSettings): String {
         val params = "{" +
             "\"cacheDir\":${jsonString(AppPaths.cacheDir.absolutePath)}," +
@@ -203,6 +237,7 @@ class SidecarManager(
     }
 
     companion object {
+        private val GSON = Gson()
         fun jsonString(value: String): String = buildString {
             append('"')
             for (ch in value) {
