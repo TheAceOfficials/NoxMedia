@@ -43,11 +43,9 @@ compose.desktop {
                 debMaintainer = "TheAceOfficials"
                 menuCategory = "Network"
                 shortcut = true
-                appCategory = "Network"
             }
             windows {
                 shortcut = true
-                menu = true
             }
             macOS {
                 bundleID = "com.tgserver.streamer.desktop"
