@@ -39,16 +39,9 @@ compose.desktop {
             vendor = "TheAceOfficials"
 
             linux {
-                packageName = "noxmedia"
                 debMaintainer = "TheAceOfficials"
                 menuCategory = "Network"
                 shortcut = true
-            }
-            windows {
-                shortcut = true
-            }
-            macOS {
-                bundleID = "com.tgserver.streamer.desktop"
             }
         }
     }
