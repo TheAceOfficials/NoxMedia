@@ -71,6 +71,9 @@ private fun DesktopApp() {
             onStateChanged = { newState -> sidecarState = newState },
         )
     }
+    val httpServer = remember {
+        DesktopServer(sidecar) { line -> logs = (logs + line).takeLast(200) }
+    }
 
     fun refreshAccount() {
         accountVersion++
@@ -156,15 +159,27 @@ private fun DesktopApp() {
                             }.getOrNull()
                             bridgeError = ping?.get("bridgeError")
                                 ?.takeIf { !it.isJsonNull }?.asString
+                            val httpResult = runCatching {
+                                httpServer.start(settings.port)
+                            }.getOrElse { e ->
+                                "HTTP server failed to start: ${e.message}"
+                            }
+                            "$result $httpResult"
+                        } else {
+                            result
                         }
-                        result
                     }
                 },
                 enabled = sidecarState == SidecarState.STOPPED ||
                     sidecarState == SidecarState.FAILED,
             ) { Text("Start server") }
             OutlinedButton(
-                onClick = { runInBackground { sidecar.stop() } },
+                onClick = {
+                    runInBackground {
+                        httpServer.stop()
+                        sidecar.stop() + " HTTP server stopped."
+                    }
+                },
                 enabled = sidecarState == SidecarState.RUNNING,
             ) { Text("Stop server") }
             OutlinedButton(
