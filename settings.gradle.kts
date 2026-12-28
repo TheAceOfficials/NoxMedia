@@ -33,3 +33,4 @@ plugins {
 
 rootProject.name = "NoxMedia"
 include(":app")
+include(":apps:desktop")

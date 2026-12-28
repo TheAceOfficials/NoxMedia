@@ -1,0 +1,48 @@
+package com.tgserver.streamer.desktop
+
+import java.util.Properties
+
+/**
+ * Desktop settings persisted as a plain properties file in the OS config
+ * directory. Deliberately separate from the Android app's preferences:
+ * mobile and desktop settings never interfere with each other.
+ */
+data class DesktopSettings(
+    val port: Int = 7788,
+    val sessionCount: Int = 6,
+    val pythonCommand: String = AppPaths.defaultPythonCommand(),
+    val bridgeDir: String = AppPaths.detectBridgeDir()?.absolutePath.orEmpty(),
+) {
+    fun save() {
+        AppPaths.ensureDirectories()
+        val props = Properties()
+        props.setProperty("port", port.toString())
+        props.setProperty("sessionCount", sessionCount.toString())
+        props.setProperty("pythonCommand", pythonCommand)
+        props.setProperty("bridgeDir", bridgeDir)
+        AppPaths.settingsFile.outputStream().use { out ->
+            props.store(out, "NoxMedia Desktop settings")
+        }
+    }
+
+    companion object {
+        fun load(): DesktopSettings {
+            val defaults = DesktopSettings()
+            val file = AppPaths.settingsFile
+            if (!file.isFile) return defaults
+            val props = Properties()
+            runCatching { file.inputStream().use { props.load(it) } }
+                .onFailure { return defaults }
+            return DesktopSettings(
+                port = props.getProperty("port")?.toIntOrNull()?.coerceIn(1024, 65535)
+                    ?: defaults.port,
+                sessionCount = props.getProperty("sessionCount")?.toIntOrNull()
+                    ?.coerceIn(3, 8) ?: defaults.sessionCount,
+                pythonCommand = props.getProperty("pythonCommand")
+                    ?.takeIf { it.isNotBlank() } ?: defaults.pythonCommand,
+                bridgeDir = props.getProperty("bridgeDir")
+                    ?.takeIf { it.isNotBlank() } ?: defaults.bridgeDir,
+            )
+        }
+    }
+}
