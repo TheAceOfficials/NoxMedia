@@ -49,6 +49,9 @@ object DesktopSync {
                 addProperty("fileName", item.fileName)
                 addProperty("rawFileName", item.rawFileName)
                 addProperty("isSplit", item.isSplit)
+                item.kitsuId?.let { addProperty("kitsuId", it) }
+                item.anilistId?.let { addProperty("anilistId", it) }
+                item.malId?.let { addProperty("malId", it) }
                 val parts = JsonArray()
                 item.parts.forEach { part ->
                     parts.add(JsonObject().apply {
@@ -188,6 +191,25 @@ object DesktopSync {
                 rawFileName = obj.str("rawFileName", obj.str("fileName")),
                 isSplit = obj.bool("isSplit") && parts.isNotEmpty(),
                 parts = parts,
+                // Anime-only guard: anime provider IDs are accepted
+                // only when the item's channel is marked anime, so a
+                // live-action title can never gain AniList/Kitsu IDs
+                // through sync.
+                kitsuId = obj.intOrNull("kitsuId")?.takeIf {
+                    it > 0 && account.channels.any { ch ->
+                        ch.id == obj.long("channelId") && ch.isAnime
+                    }
+                },
+                anilistId = obj.intOrNull("anilistId")?.takeIf {
+                    it > 0 && account.channels.any { ch ->
+                        ch.id == obj.long("channelId") && ch.isAnime
+                    }
+                },
+                malId = obj.intOrNull("malId")?.takeIf {
+                    it > 0 && account.channels.any { ch ->
+                        ch.id == obj.long("channelId") && ch.isAnime
+                    }
+                },
             )
             if (id !in byId) itemsAdded++
             byId[id] = item

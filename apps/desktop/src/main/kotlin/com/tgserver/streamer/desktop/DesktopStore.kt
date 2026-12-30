@@ -51,6 +51,11 @@ data class DesktopMediaItem(
     var rawFileName: String = "",
     var isSplit: Boolean = false,
     var parts: MutableList<DesktopSplitPart> = mutableListOf(),
+    // Anime provider IDs. Only ever set for anime-channel content;
+    // they arrive via sync from Android or future desktop detection.
+    var kitsuId: Int? = null,
+    var anilistId: Int? = null,
+    var malId: Int? = null,
 ) {
     val isSeriesLike: Boolean
         get() = type == "series" || type == "anime" ||
@@ -181,6 +186,11 @@ object DesktopStore {
                 parts = mutableListOf(),
             )
             if (item.id.isNotBlank()) {
+                byId[item.id]?.let { existing ->
+                    item.kitsuId = existing.kitsuId
+                    item.anilistId = existing.anilistId
+                    item.malId = existing.malId
+                }
                 byId[item.id] = item
                 seen++
             }
