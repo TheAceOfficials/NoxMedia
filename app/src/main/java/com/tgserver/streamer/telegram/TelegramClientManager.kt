@@ -459,6 +459,7 @@ class TelegramClientManager(private val context: Context) {
         }
 
         autoEnrichMissingMetadata()
+        backfillAnimeCrossIds()
     }
 
     fun cleanupSplitDuplicates(): Int {
@@ -1193,6 +1194,59 @@ class TelegramClientManager(private val context: Context) {
                 if (changed) {
                     saveMediaIndex()
                 }
+            }
+        }
+    }
+
+    /**
+     * Background backfill of AniList/MAL cross-IDs for anime titles
+     * that already carry an anime identity (Kitsu/AniList/MAL).
+     *
+     * Anime-only guard: only items from channels marked anime are
+     * touched, manual matches are never modified, and only the ID
+     * fields change — title, poster and overview are left exactly as
+     * they are. Live-action items are never visited.
+     */
+    fun backfillAnimeCrossIds(onlyChannelId: Long? = null) {
+        val candidates = mediaIndex.values.filter { item ->
+            (onlyChannelId == null || item.channelId == onlyChannelId) &&
+                com.tgserver.streamer.metadata.AnimeMatchLogic
+                    .shouldBackfillAnimeIds(
+                        isAnimeChannel = channels[item.channelId]?.isAnime ?: false,
+                        isManuallyMatched = item.isManuallyMatched,
+                        hasKitsuId = (item.kitsuId ?: 0) > 0,
+                        hasAnilistId = (item.anilistId ?: 0) > 0,
+                        hasMalId = (item.malId ?: 0) > 0
+                    )
+        }
+        if (candidates.isEmpty()) return
+
+        managerScope.launch {
+            // One mapping lookup per distinct title identity, not per
+            // episode: episodes of one show share the same IDs.
+            val byIdentity = candidates.groupBy {
+                Triple(it.kitsuId, it.anilistId, it.malId)
+            }
+            var changed = false
+            for ((identity, items) in byIdentity) {
+                val (kitsu, anilist, mal) = metadataEnricher.resolveAnimeCrossIds(
+                    identity.first, identity.second, identity.third
+                )
+                for (item in items) {
+                    if ((item.kitsuId ?: 0) <= 0 && (kitsu ?: 0) > 0) {
+                        item.kitsuId = kitsu; changed = true
+                    }
+                    if ((item.anilistId ?: 0) <= 0 && (anilist ?: 0) > 0) {
+                        item.anilistId = anilist; changed = true
+                    }
+                    if ((item.malId ?: 0) <= 0 && (mal ?: 0) > 0) {
+                        item.malId = mal; changed = true
+                    }
+                }
+            }
+            if (changed) {
+                saveMediaIndex()
+                Log.d(TAG, "Anime cross-ID backfill updated ${candidates.size} item(s)")
             }
         }
     }
@@ -2749,6 +2803,7 @@ class TelegramClientManager(private val context: Context) {
             )
             _scanProgress.value = _scanProgress.value + (channelId to finalProgress)
             onProgress(finalProgress)
+            backfillAnimeCrossIds(channelId)
 
             Result.success(newItemsAdded)
         } catch (e: Exception) {
