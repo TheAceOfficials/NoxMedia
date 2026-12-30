@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import com.tgserver.streamer.ui.components.AppUpdateBanner
+import com.tgserver.streamer.ui.components.pressFeedback
 import com.tgserver.streamer.ui.components.AppUpdateDialog
 import com.tgserver.streamer.update.AppReleaseInfo
 import com.tgserver.streamer.update.UpdateUiState
@@ -781,11 +782,16 @@ private fun RecentMediaCard(
     group: MediaGroup,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .width(114.dp)
+            .pressFeedback(interactionSource)
             .clip(RoundedCornerShape(14.dp))
-            .clickable { onClick() },
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) { onClick() },
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Box(

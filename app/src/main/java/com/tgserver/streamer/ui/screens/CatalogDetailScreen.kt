@@ -33,6 +33,8 @@ import com.tgserver.streamer.data.model.CatalogDefinition
 import com.tgserver.streamer.data.model.MediaGroup
 import com.tgserver.streamer.theme.BackgroundOled
 import com.tgserver.streamer.ui.MainAppViewModel
+import com.tgserver.streamer.ui.components.pressFeedback
+import androidx.compose.foundation.interaction.MutableInteractionSource
 
 private val NdotFont = FontFamily(Font(R.font.ndot))
 
@@ -276,11 +278,16 @@ private fun CatalogMediaCard(
     group: MediaGroup,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .pressFeedback(interactionSource)
             .clip(RoundedCornerShape(12.dp))
-            .clickable { onClick() },
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) { onClick() },
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Box(

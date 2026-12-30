@@ -62,6 +62,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import com.tgserver.streamer.ui.components.pressFeedback
+import androidx.compose.foundation.interaction.MutableInteractionSource
 
 // Pixel Dot-Matrix Font (Exact match with HomeScreen / LibraryScreen design)
 private val NdotFont = FontFamily(Font(R.font.ndot))
@@ -905,7 +907,10 @@ private fun ChannelItemCard(
                         text = statsText,
                         color = Color(0xFF9CA3AF),
                         fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Normal
+                        fontWeight = FontWeight.Normal,
+                        // Tabular numbers: counts ticking up during a scan
+                        // keep the same width instead of shifting the row.
+                        fontFeatureSettings = "tnum"
                     )
                 }
 
@@ -933,8 +938,10 @@ private fun ChannelItemCard(
                     }
 
                     // Scan / Scanning Button
+                    val scanInteractionSource = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
+                            .pressFeedback(scanInteractionSource, pressedScale = 0.94f)
                             .height(28.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (isScanning) Color(0xFF15261C) else Color(0xFF22242D))
@@ -943,7 +950,10 @@ private fun ChannelItemCard(
                                 if (isScanning) Color(0xFF10B981) else Color(0xFF353846),
                                 RoundedCornerShape(14.dp)
                             )
-                            .clickable {
+                            .clickable(
+                                interactionSource = scanInteractionSource,
+                                indication = null
+                            ) {
                                 if (isScanning) onStopScan() else onScan()
                             }
                             .padding(horizontal = 14.dp),

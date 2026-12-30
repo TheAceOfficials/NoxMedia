@@ -89,6 +89,7 @@ import com.tgserver.streamer.data.model.*
 import com.tgserver.streamer.metadata.EnrichedMetadata
 import com.tgserver.streamer.theme.*
 import com.tgserver.streamer.ui.MainAppViewModel
+import com.tgserver.streamer.ui.components.rememberReducedMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -240,7 +241,9 @@ fun RemoteImage(
     val context = LocalContext.current.applicationContext
     val client = remember(context) { getImageHttpClient(context) }
     var bitmap by remember(url, size) { mutableStateOf<ImageBitmap?>(null) }
-    var isLoading by remember(url, size) { mutableStateOf(false) }
+    // Only network-loaded posters fade in; cache hits appear instantly so
+    // scrolling back never flickers.
+    var fadeInOnLoad by remember(url, size) { mutableStateOf(false) }
 
     LaunchedEffect(url, size) {
         if (url.isNullOrBlank()) {
@@ -259,7 +262,7 @@ fun RemoteImage(
             return@LaunchedEffect
         }
 
-        isLoading = true
+        fadeInOnLoad = true
         withContext(Dispatchers.IO) {
             try {
                 var loadedBmp: ImageBitmap? = null
@@ -295,17 +298,25 @@ fun RemoteImage(
                 }
             } catch (_: Exception) {
             }
-            withContext(Dispatchers.Main) {
-                isLoading = false
-            }
         }
     }
+
+    val reducedMotion = rememberReducedMotion()
+    val posterAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = if (fadeInOnLoad && !reducedMotion) {
+            tween(durationMillis = 180, easing = FastOutSlowInEasing)
+        } else {
+            snap()
+        },
+        label = "poster_fade_in"
+    )
 
     if (bitmap != null) {
         Image(
             bitmap = bitmap!!,
             contentDescription = contentDescription,
-            modifier = modifier,
+            modifier = modifier.graphicsLayer { alpha = posterAlpha },
             contentScale = contentScale
         )
     } else {
@@ -318,20 +329,14 @@ fun RemoteImage(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    color = Color(0xFFA855F7),
-                    strokeWidth = 2.dp
-                )
-            } else {
-                Icon(
-                    imageVector = if (isSeries) Icons.Default.Tv else Icons.Default.Movie,
-                    contentDescription = null,
-                    tint = Color(0xFF4A4D5A),
-                    modifier = Modifier.size(28.dp)
-                )
-            }
+            // Clean placeholder while loading: a spinner on every poster
+            // makes the whole grid feel busy; the fade-in is the signal.
+            Icon(
+                imageVector = if (isSeries) Icons.Default.Tv else Icons.Default.Movie,
+                contentDescription = null,
+                tint = Color(0xFF4A4D5A),
+                modifier = Modifier.size(28.dp)
+            )
         }
     }
 }

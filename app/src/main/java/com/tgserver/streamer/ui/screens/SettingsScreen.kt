@@ -300,8 +300,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                     AnimatedVisibility(
                         visible = expandedAccount,
-                        enter = fadeIn(tween(180)) + expandVertically(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
-                        exit = fadeOut(tween(140)) + shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow))
+                        enter = fadeIn(tween(200, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                     ) {
                         Column(
                             modifier = Modifier
@@ -707,8 +707,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                     // Expandable Info Workflow Explainer
                     AnimatedVisibility(
                         visible = showAnimeWorkflowInfo,
-                        enter = fadeIn(tween(150)) + expandVertically(),
-                        exit = fadeOut(tween(120)) + shrinkVertically()
+                        enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                     ) {
                         Box(
                             modifier = Modifier
@@ -1201,8 +1201,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 AnimatedVisibility(
                     visible = showArtworkInfo,
-                    enter = fadeIn(tween(150)) + expandVertically(),
-                    exit = fadeOut(tween(120)) + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Box(
                         modifier = Modifier
@@ -1294,8 +1294,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 AnimatedVisibility(
                     visible = showServerEngineInfo,
-                    enter = fadeIn(tween(150)) + expandVertically(),
-                    exit = fadeOut(tween(120)) + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Box(
                         modifier = Modifier
@@ -1463,8 +1463,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 AnimatedVisibility(
                     visible = showRemoteAccessInfo,
-                    enter = fadeIn(tween(150)) + expandVertically(),
-                    exit = fadeOut(tween(120)) + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Box(
                         modifier = Modifier
@@ -1645,8 +1645,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 AnimatedVisibility(
                     visible = autoSleepEnabled,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Column(
                         modifier = Modifier
@@ -2691,8 +2691,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                 // Expandable info box for Alexa
                 AnimatedVisibility(
                     visible = showAlexaInfo,
-                    enter = fadeIn(tween(150)) + expandVertically(),
-                    exit = fadeOut(tween(120)) + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Box(
                         modifier = Modifier
@@ -2726,8 +2726,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 AnimatedVisibility(
                     visible = alexaVoiceControlEnabled,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Column(
                         modifier = Modifier
@@ -2833,8 +2833,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 AnimatedVisibility(
                     visible = autoBackupEnabled,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
+                    enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                 ) {
                     Column(modifier = Modifier.padding(top = 12.dp)) {
                         Text(
@@ -3349,8 +3349,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                     AnimatedVisibility(
                         visible = showBetaInfo,
-                        enter = fadeIn(tween(150)) + expandVertically(),
-                        exit = fadeOut(tween(120)) + shrinkVertically()
+                        enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                     ) {
                         Box(
                             modifier = Modifier
@@ -3455,8 +3455,8 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                     // Expanded What's New items
                     AnimatedVisibility(
                         visible = expandedWhatsNew,
-                        enter = fadeIn() + expandVertically(),
-                        exit = fadeOut() + shrinkVertically()
+                        enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
                     ) {
                         Column(
                             modifier = Modifier
@@ -4049,8 +4049,8 @@ private fun MinimalSettingsCard(
 
             AnimatedVisibility(
                 visible = isExpanded,
-                enter = fadeIn(tween(180)) + expandVertically(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
-                exit = fadeOut(tween(140)) + shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow))
+                enter = fadeIn(tween(200, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
             ) {
                 Column(
                     modifier = Modifier
@@ -4118,8 +4118,8 @@ private fun SettingToggleRow(
 
         AnimatedVisibility(
             visible = showInfo,
-            enter = fadeIn(tween(150)) + expandVertically(),
-            exit = fadeOut(tween(120)) + shrinkVertically()
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
         ) {
             Box(
                 modifier = Modifier
@@ -4194,8 +4194,8 @@ private fun SettingActionRow(
 
         AnimatedVisibility(
             visible = showInfo,
-            enter = fadeIn(tween(150)) + expandVertically(),
-            exit = fadeOut(tween(120)) + shrinkVertically()
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(120)) + shrinkVertically(tween(160, easing = FastOutLinearInEasing))
         ) {
             Box(
                 modifier = Modifier
