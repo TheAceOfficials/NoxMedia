@@ -22,6 +22,9 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -2585,9 +2588,12 @@ class TelegramClientManager(private val context: Context) {
                 if (maxMsgId > newestEncounteredMsgId) newestEncounteredMsgId = maxMsgId
                 totalMessagesScanned += messagesScanned
 
-                // 1. Process regular media items in this batch
+                // 1. Process regular media items in this batch.
+                // Parse first, enrich in parallel (below), then index
+                // sequentially so duplicate/manual rules stay exact.
                 val itemsArr = obj.optJSONArray("items")
                 if (itemsArr != null) {
+                    val parsedItems = mutableListOf<Pair<MediaItem, String>>()
                     for (i in 0 until itemsArr.length()) {
                         val mObj = itemsArr.getJSONObject(i)
                         val mMsgId = mObj.getInt("messageId")
@@ -2613,21 +2619,70 @@ class TelegramClientManager(private val context: Context) {
                             rating = mObj.optDouble("rating", 0.0)
                         )
 
-                        // Never overwrite a manual match on rescan/resume.
-                        if (mediaIndex[item.id]?.isManuallyMatched == true) {
+                        parsedItems.add(item to mObj.optString("rawFileName", item.fileName))
+                    }
+
+                    // Parallel metadata enrichment, max 4 at a time.
+                    // One representative per show/title goes first so
+                    // the show cache is warm; the rest then hit cache
+                    // and only fetch episode details. Provider pacing
+                    // inside MetadataEnricher (AniList ~30/min with
+                    // Retry-After) still applies across threads.
+                    // Manual matches and already-indexed matched items
+                    // are never re-enriched or overwritten.
+                    val toEnrich = parsedItems.map { it.first }.filter { item ->
+                        val existing = mediaIndex[item.id]
+                        existing == null || (!existing.isManuallyMatched &&
+                            existing.posterUrl.isNullOrBlank() &&
+                            existing.imdbId.isNullOrBlank() &&
+                            existing.tmdbId == null && existing.kitsuId == null)
+                    }
+                    if (toEnrich.isNotEmpty()) {
+                        val enrichGate = Semaphore(4)
+                        suspend fun enrichParallel(items: List<MediaItem>) {
+                            coroutineScope {
+                                items.map { item ->
+                                    async(Dispatchers.IO) {
+                                        enrichGate.withPermit {
+                                            try {
+                                                metadataEnricher.enrich(
+                                                    item = item,
+                                                    isAnimeChannel = isAnime,
+                                                    tmdbKey = tmdbKey,
+                                                    tvdbKey = tvdbKey,
+                                                    animePreference = animePref,
+                                                    animeProviderMode = animeMode
+                                                )
+                                            } catch (e: Exception) {
+                                                Log.w(TAG, "Enrich failed for ${item.fileName}: ${e.message}")
+                                            }
+                                        }
+                                    }
+                                }.awaitAll()
+                            }
+                        }
+                        val representatives = toEnrich
+                            .groupBy { "${it.title.trim().lowercase()}:${it.type}:${it.year ?: ""}" }
+                            .values.map { it.first() }
+                        enrichParallel(representatives)
+                        val repIds = representatives.map { System.identityHashCode(it) }.toSet()
+                        val rest = toEnrich.filter { System.identityHashCode(it) !in repIds }
+                        if (rest.isNotEmpty()) enrichParallel(rest)
+                    }
+
+                    for ((item, rawFn) in parsedItems) {
+                        // Never overwrite a manual match on rescan/resume,
+                        // and keep already-indexed matched items as-is.
+                        val existingItem = mediaIndex[item.id]
+                        if (existingItem != null && (existingItem.isManuallyMatched ||
+                                !existingItem.posterUrl.isNullOrBlank() ||
+                                !existingItem.imdbId.isNullOrBlank() ||
+                                existingItem.tmdbId != null ||
+                                existingItem.kitsuId != null)
+                        ) {
                             unmatchedIndex.remove("unmatched_${item.channelId}_${item.messageId}")
                             continue
                         }
-
-                        // Enrich metadata
-                        metadataEnricher.enrich(
-                            item = item,
-                            isAnimeChannel = isAnime,
-                            tmdbKey = tmdbKey,
-                            tvdbKey = tvdbKey,
-                            animePreference = animePref,
-                            animeProviderMode = animeMode
-                        )
 
                         val isMatched = !item.posterUrl.isNullOrBlank() ||
                                 !item.imdbId.isNullOrBlank() ||
@@ -2666,7 +2721,6 @@ class TelegramClientManager(private val context: Context) {
                             totalBytesScanned += item.sizeBytes
                         } else {
                             // Unmatched media item
-                            val rawFn = mObj.optString("rawFileName", item.fileName)
                             val un = UnmatchedItem(
                                 id = "unmatched_${item.channelId}_${item.messageId}",
                                 channelId = item.channelId,
