@@ -5,12 +5,12 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
- * Authentication for the management REST API (/api/*).
+ * Authentication for the management REST API (/api/ endpoints).
  *
  * The HTTP server binds to 0.0.0.0 so players on the LAN can stream, which
  * also means anyone on the same Wi-Fi can reach the management endpoints.
  * Those endpoints can read account state, change channels, change settings
- * and log the Telegram account out, so every /api/* request must carry the
+ * and log the Telegram account out, so every /api/ request must carry the
  * per-install token shown in Settings > Media Server, either as the
  * X-NoxMedia-Token header or as an Authorization: Bearer token.
  *
