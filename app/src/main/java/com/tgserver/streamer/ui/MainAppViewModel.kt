@@ -1434,7 +1434,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             var mode: Boolean? = exact
             while (mode != null) {
                 try {
-                    if (mode) tgClient.cleanupExactDuplicates()
+                    if (mode == true) tgClient.cleanupExactDuplicates()
                     else tgClient.cleanupSplitDuplicates()
                 } catch (e: Exception) {
                     Log.w("MainAppViewModel", "Duplicate cleanup failed: ${e.message}")
