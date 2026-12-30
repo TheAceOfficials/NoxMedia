@@ -15,10 +15,10 @@ Find answers to common questions regarding NoxMedia setup, streaming protocols, 
 ---
 
 ### Can I stream outside my home Wi-Fi network?
-**Yes.** There are multiple supported methods to access your server remotely:
-1. **Tailscale / WireGuard (Recommended)**: Install Tailscale on your host device and your remote device (iPhone, laptop). You obtain a secure private mesh IP (e.g., `http://100.x.y.z:7788`).
-2. **Cloudflare Tunnels**: Route port 7788 through a Cloudflare tunnel to your personal domain.
-3. **Router Port Forwarding**: Forward external port `7788` to your host device's local IP address in router administration.
+**Yes — but only through a private VPN mesh.**
+1. **Tailscale / WireGuard (Recommended)**: Install Tailscale on your host device and your remote device (iPhone, laptop). You obtain a secure private mesh IP (e.g., `http://100.x.y.z:7788`) that only your own devices can reach.
+
+> **Warning:** Never expose NoxMedia to the public internet — no Cloudflare Tunnel, no ngrok, no router port forwarding. The server is designed for your home network and your own VPN devices. Anyone who can reach the port can reach your media library and player endpoints. Management endpoints (`/api/*`) additionally require the token from **Settings > Media Server**, but that token is not a substitute for keeping the server off the public internet.
 
 ---
 
