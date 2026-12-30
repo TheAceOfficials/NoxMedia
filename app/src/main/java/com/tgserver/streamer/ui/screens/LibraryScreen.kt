@@ -136,7 +136,7 @@ fun sizedPosterUrl(url: String?, size: PosterSize): String? {
             PosterSize.DETAIL -> "w780"
             PosterSize.HERO -> "w1280"
         }
-        sized = sized.replace(Regex("/t/p/(?:w\d+|original)/"), "/t/p/$variant/")
+        sized = sized.replace(Regex("""/t/p/(?:w\d+|original)/"""), "/t/p/$variant/")
     }
 
     if (sized.contains("kitsu.io") || sized.contains("kitsu.app")) {
