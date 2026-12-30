@@ -147,10 +147,11 @@ class LocalHttpServer(
         val method = session.method
         val headers = session.headers
 
-        // Handle CORS Preflight
+        // Handle CORS Preflight. Management API (/api/*) deliberately gets
+        // no CORS headers: browsers must not be able to call it cross-origin.
         if (method == Method.OPTIONS) {
             val response = newFixedLengthResponse(Response.Status.OK, "text/plain", "")
-            addCorsHeaders(response)
+            if (!uri.startsWith("/api/")) addCorsHeaders(response)
             return response
         }
 
@@ -161,7 +162,12 @@ class LocalHttpServer(
         }
 
         val response = try {
-            when {
+            if (uri.startsWith("/api/") && !ManagementAuth.isAuthorized(context, headers)) {
+                val err = JsonObject().apply {
+                    addProperty("error", "Unauthorized: management API requires the token from NoxMedia Settings > Media Server (X-NoxMedia-Token header).")
+                }
+                newFixedLengthResponse(Response.Status.UNAUTHORIZED, "application/json", gson.toJson(err))
+            } else when {
                 // 1. Stremio Addon Endpoints (support both /manifest.json and /stremio/manifest.json)
                 normUri == "/manifest.json" || normUri == "" || normUri == "/" -> handleManifest()
                 normUri.startsWith("/catalog/") -> handleCatalog(normUri)
@@ -204,7 +210,9 @@ class LocalHttpServer(
             newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json", gson.toJson(err))
         }
 
-        addCorsHeaders(response)
+        // Streaming, Stremio and Jellyfin routes keep their CORS headers so
+        // existing players keep working; management API does not get them.
+        if (!uri.startsWith("/api/")) addCorsHeaders(response)
         return response
     }
 
@@ -1580,8 +1588,23 @@ class LocalHttpServer(
         return handleGetStatus()
     }
 
+    // Public view of the auth state. The Telegram session string, phone
+    // code hash and phone number must never leave the device over HTTP:
+    // anyone holding the session string owns the Telegram account.
+    private fun safeAuthJson(): JsonObject {
+        val s = tgClient.sessionState.value
+        return JsonObject().apply {
+            addProperty("isLoggedIn", s.isLoggedIn)
+            addProperty("firstName", s.firstName)
+            addProperty("username", s.username)
+            addProperty("userId", s.userId)
+            if (s.avatarUrl != null) addProperty("avatarUrl", s.avatarUrl)
+            if (s.lastError != null) addProperty("lastError", s.lastError)
+        }
+    }
+
     private fun handleGetAuthStatus(): Response {
-        return newFixedLengthResponse(Response.Status.OK, "application/json", gson.toJson(tgClient.sessionState.value))
+        return newFixedLengthResponse(Response.Status.OK, "application/json", gson.toJson(safeAuthJson()))
     }
 
     private fun handleSendCode(session: IHTTPSession): Response = runBlocking {
@@ -1608,7 +1631,7 @@ class LocalHttpServer(
         val res = JsonObject()
         if (result.isSuccess) {
             res.addProperty("success", true)
-            res.add("session", gson.toJsonTree(result.getOrNull()))
+            res.add("session", safeAuthJson())
         } else {
             res.addProperty("success", false)
             res.addProperty("error", result.exceptionOrNull()?.message)
@@ -1624,7 +1647,7 @@ class LocalHttpServer(
         val res = JsonObject()
         if (result.isSuccess) {
             res.addProperty("success", true)
-            res.add("session", gson.toJsonTree(result.getOrNull()))
+            res.add("session", safeAuthJson())
         } else {
             res.addProperty("success", false)
             res.addProperty("error", result.exceptionOrNull()?.message)
@@ -1640,7 +1663,7 @@ class LocalHttpServer(
         val res = JsonObject()
         if (result.isSuccess) {
             res.addProperty("success", true)
-            res.add("session", gson.toJsonTree(result.getOrNull()))
+            res.add("session", safeAuthJson())
         } else {
             res.addProperty("success", false)
             res.addProperty("error", result.exceptionOrNull()?.message)
@@ -1717,8 +1740,25 @@ class LocalHttpServer(
         return newFixedLengthResponse(Response.Status.OK, "application/json", gson.toJson(media))
     }
 
+    // Settings view with every secret removed. Clients only learn whether
+    // a key is configured, never the key itself.
+    private fun safeSettingsJson(): JsonObject {
+        val obj = gson.toJsonTree(config).asJsonObject
+        listOf(
+            "telegramApiHash", "customPosterApiKey", "tmdbApiKey",
+            "tvdbApiKey", "geminiApiKey", "openRouterApiKey"
+        ).forEach { obj.remove(it) }
+        obj.addProperty("telegramApiHashConfigured", config.telegramApiHash.isNotBlank())
+        obj.addProperty("customPosterApiKeyConfigured", config.customPosterApiKey.isNotBlank())
+        obj.addProperty("tmdbApiKeyConfigured", config.tmdbApiKey.isNotBlank())
+        obj.addProperty("tvdbApiKeyConfigured", config.tvdbApiKey.isNotBlank())
+        obj.addProperty("geminiApiKeyConfigured", config.geminiApiKey.isNotBlank())
+        obj.addProperty("openRouterApiKeyConfigured", config.openRouterApiKey.isNotBlank())
+        return obj
+    }
+
     private fun handleGetSettings(): Response {
-        return newFixedLengthResponse(Response.Status.OK, "application/json", gson.toJson(config))
+        return newFixedLengthResponse(Response.Status.OK, "application/json", gson.toJson(safeSettingsJson()))
     }
 
     private fun handleSaveSettings(session: IHTTPSession): Response {
@@ -1726,7 +1766,11 @@ class LocalHttpServer(
         body?.let {
             if (it.has("port")) config.port = it.get("port").asInt
             if (it.has("customPosterUrl")) config.customPosterUrl = it.get("customPosterUrl").asString
-            if (it.has("customPosterApiKey")) config.customPosterApiKey = it.get("customPosterApiKey").asString
+            // Blank means "unchanged" so a client round-tripping the
+            // secret-free GET response cannot wipe the stored key.
+            if (it.has("customPosterApiKey") && it.get("customPosterApiKey").asString.isNotBlank()) {
+                config.customPosterApiKey = it.get("customPosterApiKey").asString
+            }
             if (it.has("bufferChunkSizeKb")) config.bufferChunkSizeKb = it.get("bufferChunkSizeKb").asInt
             if (it.has("autoSleepEnabled")) config.autoSleepEnabled = it.get("autoSleepEnabled").asBoolean
             if (it.has("autoSleepTimeoutMinutes")) config.autoSleepTimeoutMinutes = it.get("autoSleepTimeoutMinutes").asInt

@@ -1765,6 +1765,69 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                 val vesperUrl = "http://$localIp:$effectivePort"
                 var selectedPlatform by remember { mutableStateOf("Vesper") }
 
+                // Management API token: /api/* endpoints require this token
+                // so other devices on the same Wi-Fi cannot read the session,
+                // change channels or log the account out.
+                var managementToken by remember {
+                    mutableStateOf(com.tgserver.streamer.server.ManagementAuth.token(context))
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "Management API Token",
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Web UI / automation tools must send this as the X-NoxMedia-Token header. Keep it private — anyone with it can control this server.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF0F1014))
+                        .border(1.dp, Color(0xFF22242D), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = managementToken,
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("NoxMedia Management API Token", managementToken))
+                        Toast.makeText(context, "Token copied", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy token",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = {
+                        managementToken = com.tgserver.streamer.server.ManagementAuth.regenerate(context)
+                        Toast.makeText(context, "New token generated — old token no longer works", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Regenerate token",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+
                 SettingToggleRow(
                     title = "Enable Media Server Bridge",
                     description = "DirectPlay streaming endpoint for third-party media players.",
