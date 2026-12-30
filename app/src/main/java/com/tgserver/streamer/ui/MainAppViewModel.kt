@@ -1326,6 +1326,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             alexaDeviceName = prefs.getString("alexa_device_name", "NoxMedia") ?: "NoxMedia",
             receiveBetaUpdates = prefs.getBoolean("receive_beta_updates", false),
             animeMetadataPreference = prefs.getString("anime_metadata_preference", "seasonal") ?: "seasonal",
+            animeProviderMode = prefs.getString("anime_provider_mode", "hybrid") ?: "hybrid",
             backupDestination = prefs.getString("backup_destination", "") ?: "",
             cloudSyncLibrary = prefs.getBoolean("cloud_sync_library", true),
             aiProvider = prefs.getString("ai_provider", "gemini") ?: "gemini",
@@ -1361,6 +1362,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             putString("alexa_device_name", cfg.alexaDeviceName)
             putBoolean("receive_beta_updates", cfg.receiveBetaUpdates)
             putString("anime_metadata_preference", cfg.animeMetadataPreference)
+            putString("anime_provider_mode", cfg.animeProviderMode)
             putString("backup_destination", cfg.backupDestination)
             putBoolean("cloud_sync_library", cfg.cloudSyncLibrary)
             putString("ai_provider", cfg.aiProvider)
@@ -1672,6 +1674,18 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         return catalogRepo.filterMediaForCatalog(catalog, mediaGroups.value, personCredits, companyCredits)
     }
 
+    fun updateAnimeProviderMode(mode: String) {
+        val clean = if (mode == "legacy") "legacy" else "hybrid"
+        val updated = _config.value.copy(animeProviderMode = clean)
+        saveStoredConfig(updated)
+        val label = if (clean == "legacy") {
+            "Legacy (Kitsu only)"
+        } else {
+            "Hybrid (AniList + Kitsu)"
+        }
+        Toast.makeText(getApplication(), "✓ Anime metadata set to $label", Toast.LENGTH_SHORT).show()
+    }
+
     fun updateAnimeMetadataPreference(pref: String) {
         val updated = _config.value.copy(animeMetadataPreference = pref)
         saveStoredConfig(updated)
@@ -1909,6 +1923,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             put("autoBackupEnabled", cfg.autoBackupEnabled)
             put("autoBackupIntervalHours", cfg.autoBackupIntervalHours)
             put("animeMetadataPreference", cfg.animeMetadataPreference)
+            put("animeProviderMode", cfg.animeProviderMode)
             put("cloudSyncLibrary", cfg.cloudSyncLibrary)
             put("port", cfg.port)
             put("streamSessionCount", cfg.streamSessionCount)
@@ -1978,6 +1993,8 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                     autoBackupEnabled = settingsObj.optBoolean("autoBackupEnabled", cur.autoBackupEnabled),
                     autoBackupIntervalHours = settingsObj.optInt("autoBackupIntervalHours", cur.autoBackupIntervalHours),
                     animeMetadataPreference = settingsObj.optString("animeMetadataPreference", cur.animeMetadataPreference),
+                    animeProviderMode = settingsObj.optString("animeProviderMode", cur.animeProviderMode)
+                        .takeIf { it == "hybrid" || it == "legacy" } ?: cur.animeProviderMode,
                     backupDestination = rawDest,
                     cloudSyncLibrary = settingsObj.optBoolean("cloudSyncLibrary", cur.cloudSyncLibrary),
                     port = settingsObj.optInt("port", cur.port).takeIf { it in 1024..65535 } ?: cur.port,

@@ -99,6 +99,7 @@ class StreamerForegroundService : Service() {
             alexaDeviceName = prefs.getString("alexa_device_name", "NoxMedia") ?: "NoxMedia",
             receiveBetaUpdates = prefs.getBoolean("receive_beta_updates", false),
             animeMetadataPreference = prefs.getString("anime_metadata_preference", "seasonal") ?: "seasonal",
+            animeProviderMode = prefs.getString("anime_provider_mode", "hybrid") ?: "hybrid",
             backupDestination = prefs.getString("backup_destination", "") ?: "",
             cloudSyncLibrary = prefs.getBoolean("cloud_sync_library", true),
             aiProvider = prefs.getString("ai_provider", "gemini") ?: "gemini",

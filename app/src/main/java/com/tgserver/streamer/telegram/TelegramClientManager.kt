@@ -1173,6 +1173,7 @@ class TelegramClientManager(private val context: Context) {
             val tmdbKey = prefs.getString("tmdb_api_key", "") ?: ""
             val tvdbKey = prefs.getString("tvdb_api_key", "") ?: ""
             val animePref = prefs.getString("anime_metadata_preference", "seasonal") ?: "seasonal"
+            val animeMode = prefs.getString("anime_provider_mode", "hybrid") ?: "hybrid"
             var changed = false
             itemsToEnrich.chunked(8).forEach { chunk ->
                 chunk.map { item ->
@@ -1184,7 +1185,8 @@ class TelegramClientManager(private val context: Context) {
                             isAnimeChannel = isAnime,
                             tmdbKey = tmdbKey,
                             tvdbKey = tvdbKey,
-                            animePreference = animePref
+                            animePreference = animePref,
+                            animeProviderMode = animeMode
                         )
                         if (!item.posterUrl.isNullOrBlank() || (!item.overview.isNullOrBlank() && !MetadataEnricher.isCjkText(item.overview))) {
                             changed = true
@@ -2306,13 +2308,15 @@ class TelegramClientManager(private val context: Context) {
         val tmdbKey = prefs.getString("tmdb_api_key", "") ?: ""
         val tvdbKey = prefs.getString("tvdb_api_key", "") ?: ""
         val animePref = prefs.getString("anime_metadata_preference", "seasonal") ?: "seasonal"
+            val animeMode = prefs.getString("anime_provider_mode", "hybrid") ?: "hybrid"
         val ch = channels[existing.channelId]
         metadataEnricher.enrich(
             item = existing,
             isAnimeChannel = ch?.isAnime ?: false,
             tmdbKey = tmdbKey,
             tvdbKey = tvdbKey,
-            animePreference = animePref
+            animePreference = animePref,
+            animeProviderMode = animeMode
         )
         mediaIndex[itemId] = existing
         saveMediaIndex()
@@ -2369,6 +2373,7 @@ class TelegramClientManager(private val context: Context) {
             val tmdbKey = prefs.getString("tmdb_api_key", "") ?: ""
             val tvdbKey = prefs.getString("tvdb_api_key", "") ?: ""
             val animePref = prefs.getString("anime_metadata_preference", "seasonal") ?: "seasonal"
+            val animeMode = prefs.getString("anime_provider_mode", "hybrid") ?: "hybrid"
 
             val minMsgId = if (incremental) getMaxKnownMessageId(channelId) else 0
             var newestEncounteredMsgId = 0
@@ -2523,7 +2528,8 @@ class TelegramClientManager(private val context: Context) {
                             isAnimeChannel = isAnime,
                             tmdbKey = tmdbKey,
                             tvdbKey = tvdbKey,
-                            animePreference = animePref
+                            animePreference = animePref,
+                            animeProviderMode = animeMode
                         )
 
                         val isMatched = !item.posterUrl.isNullOrBlank() ||
@@ -2658,7 +2664,8 @@ class TelegramClientManager(private val context: Context) {
                             isAnimeChannel = isAnime,
                             tmdbKey = tmdbKey,
                             tvdbKey = tvdbKey,
-                            animePreference = animePref
+                            animePreference = animePref,
+                            animeProviderMode = animeMode
                         )
 
                         val isMatched = !splitItem.posterUrl.isNullOrBlank() ||

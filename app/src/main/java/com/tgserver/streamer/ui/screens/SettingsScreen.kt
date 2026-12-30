@@ -866,6 +866,46 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                // Anime provider mode: hybrid AniList+Kitsu, or legacy rollback
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF161820))
+                        .border(1.dp, Color(0xFF242732), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Anime Metadata: Hybrid (AniList + Kitsu)",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (config.animeProviderMode == "legacy") {
+                                "Legacy mode: Kitsu only, pre-hybrid priority"
+                            } else {
+                                "AniList detection + Kitsu episodes, anime channels only"
+                            },
+                            color = Color(0xFFA0A3B0),
+                            fontSize = 10.sp
+                        )
+                    }
+                    Switch(
+                        checked = config.animeProviderMode != "legacy",
+                        onCheckedChange = { hybrid ->
+                            viewModel.updateAnimeProviderMode(
+                                if (hybrid) "hybrid" else "legacy"
+                            )
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
                 // Cascade Fallback Engine Container
                 Column(
                     modifier = Modifier
@@ -887,11 +927,19 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                     FallbackPipelineRow(category = "Series", steps = listOf("TVDB", "TMDB", "Cinemeta"))
                     FallbackPipelineRow(
                         category = "Anime",
-                        steps = if (config.animeMetadataPreference == "kitsu") {
-                            listOf("Kitsu", "TVDB", "TMDB", "Cinemeta")
-                        } else {
-                            listOf("TVDB", "TMDB", "Kitsu", "Cinemeta")
+                        steps = when {
+                            config.animeProviderMode == "legacy" ->
+                                listOf("TMDB", "TVDB", "Kitsu", "Cinemeta")
+                            config.animeMetadataPreference == "kitsu" ->
+                                listOf("AniList", "Kitsu", "TMDB", "TVDB", "Cinemeta")
+                            else ->
+                                listOf("TMDB", "TVDB", "AniList", "Kitsu", "Cinemeta")
                         }
+                    )
+                    Text(
+                        text = "• AniList/Kitsu run only on channels marked Anime. Live-action never gets anime IDs.",
+                        color = TextTertiary,
+                        fontSize = 10.sp
                     )
                     Text(
                         text = "• Missing keys fallback automatically to next provider.",
