@@ -1558,7 +1558,7 @@ class TelegramClientManager(private val context: Context) {
                 )
 
             val apiId = getApiId()
-            val apiHash = getApiHash().replace(Regex("\s+"), "")
+            val apiHash = getApiHash().filter { !it.isWhitespace() }
             if (apiId <= 0 || apiHash.length < 20) {
                 return@withContext Result.failure(IllegalStateException("API ID and API HASH are required. Please configure them first."))
             }
