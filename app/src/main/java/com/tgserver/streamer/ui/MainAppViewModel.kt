@@ -726,6 +726,8 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 imdbId = enriched.imdbId ?: matchedMeta.imdbId,
                 tmdbId = enriched.tmdbId ?: matchedMeta.tmdbId,
                 kitsuId = enriched.kitsuId ?: matchedMeta.kitsuId,
+                anilistId = enriched.anilistId ?: matchedMeta.anilistId,
+                malId = enriched.malId ?: matchedMeta.malId,
                 episodeThumbnailUrl = enriched.episodeThumbnailUrl ?: matchedMeta.episodeThumbnailUrl
             )
             val item = tgClient.matchUnmatchedItem(unmatchedId, finalMeta, targetType)
@@ -792,6 +794,8 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 imdbId = enriched.imdbId ?: matchedMeta.imdbId,
                 tmdbId = enriched.tmdbId ?: matchedMeta.tmdbId,
                 kitsuId = enriched.kitsuId ?: matchedMeta.kitsuId,
+                anilistId = enriched.anilistId ?: matchedMeta.anilistId,
+                malId = enriched.malId ?: matchedMeta.malId,
                 episodeThumbnailUrl = enriched.episodeThumbnailUrl ?: matchedMeta.episodeThumbnailUrl
             )
             val matched = tgClient.matchUnmatchedItemsBatch(unmatchedIds, finalMeta, targetType, episodeMap, episodeThumbMap)
@@ -1046,6 +1050,8 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                     imdbId = enriched.imdbId ?: meta.imdbId,
                     tmdbId = enriched.tmdbId ?: meta.tmdbId,
                     kitsuId = enriched.kitsuId ?: meta.kitsuId ?: item.kitsuId,
+                    anilistId = enriched.anilistId ?: meta.anilistId ?: item.anilistId,
+                    malId = enriched.malId ?: meta.malId ?: item.malId,
                     isManuallyMatched = true,
                     lastModified = System.currentTimeMillis()
                 )

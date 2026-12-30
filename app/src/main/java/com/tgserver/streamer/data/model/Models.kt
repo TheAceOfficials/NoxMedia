@@ -74,6 +74,8 @@ data class MediaItem(
     var tmdbId: Int? = null,
     var tvdbId: Int? = null,
     var kitsuId: Int? = null,
+    var anilistId: Int? = null,
+    var malId: Int? = null,
     var episodeThumbnailUrl: String? = null,
     val isSplit: Boolean = false,
     val parts: List<SplitPart> = emptyList(),
@@ -145,6 +147,8 @@ data class MediaGroup(
     val rating: Double = 0.0,
     val tvdbId: Int? = null,
     val kitsuId: Int? = null,
+    val anilistId: Int? = null,
+    val malId: Int? = null,
     val dbPriority: String? = null
 ) {
     val distinctEpisodeCount: Int
@@ -350,6 +354,8 @@ fun List<MediaItem>.toMediaGroups(): List<MediaGroup> {
         val bestTmdb = items.firstOrNull { it.tmdbId != null && it.tmdbId!! > 0 }?.tmdbId ?: primary.tmdbId
         val bestTvdb = items.firstOrNull { it.tvdbId != null && it.tvdbId!! > 0 }?.tvdbId ?: primary.tvdbId
         val bestKitsu = items.firstOrNull { it.kitsuId != null && it.kitsuId!! > 0 }?.kitsuId ?: primary.kitsuId
+        val bestAnilist = items.firstOrNull { it.anilistId != null && it.anilistId!! > 0 }?.anilistId ?: primary.anilistId
+        val bestMal = items.firstOrNull { it.malId != null && it.malId!! > 0 }?.malId ?: primary.malId
         val bestDbPriority = items.firstOrNull { !it.dbPriority.isNullOrBlank() }?.dbPriority ?: primary.dbPriority
         val bestQuality = items.maxByOrNull {
             when {
@@ -374,6 +380,8 @@ fun List<MediaItem>.toMediaGroups(): List<MediaGroup> {
             tmdbId = bestTmdb,
             tvdbId = bestTvdb,
             kitsuId = bestKitsu,
+            anilistId = bestAnilist,
+            malId = bestMal,
             dbPriority = bestDbPriority,
             qualityBadge = formatShortBadge(bestQuality),
             items = items.sortedWith(compareBy({ it.season ?: 1 }, { it.episode ?: 1 })),
@@ -480,6 +488,9 @@ data class ServerConfig(
     var alexaDeviceName: String = "NoxMedia",
     var receiveBetaUpdates: Boolean = false,
     var animeMetadataPreference: String = "seasonal",
+    // "hybrid" = AniList primary + Kitsu fallback for anime channels.
+    // "legacy" rolls provider priority back to the pre-hybrid order.
+    var animeProviderMode: String = "hybrid",
     var backupDestination: String = "",
     var cloudSyncLibrary: Boolean = true,
     var aiProvider: String = "gemini",

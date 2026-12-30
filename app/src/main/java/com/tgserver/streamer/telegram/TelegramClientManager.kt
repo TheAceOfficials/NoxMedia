@@ -1972,6 +1972,8 @@ class TelegramClientManager(private val context: Context) {
         if (!matchedMeta.imdbId.isNullOrBlank()) baseItem.imdbId = matchedMeta.imdbId
         if (matchedMeta.tmdbId != null && matchedMeta.tmdbId > 0) baseItem.tmdbId = matchedMeta.tmdbId
         if (matchedMeta.kitsuId != null && matchedMeta.kitsuId > 0) baseItem.kitsuId = matchedMeta.kitsuId
+        if (matchedMeta.anilistId != null && matchedMeta.anilistId > 0) baseItem.anilistId = matchedMeta.anilistId
+        if (matchedMeta.malId != null && matchedMeta.malId > 0) baseItem.malId = matchedMeta.malId
         if (!matchedMeta.episodeThumbnailUrl.isNullOrBlank()) baseItem.episodeThumbnailUrl = matchedMeta.episodeThumbnailUrl
 
         baseItem.isManuallyMatched = true
@@ -2032,6 +2034,10 @@ class TelegramClientManager(private val context: Context) {
             if (!matchedMeta.imdbId.isNullOrBlank()) baseItem.imdbId = matchedMeta.imdbId
             if (matchedMeta.tmdbId != null && matchedMeta.tmdbId > 0) baseItem.tmdbId = matchedMeta.tmdbId
             if (matchedMeta.kitsuId != null && matchedMeta.kitsuId > 0) baseItem.kitsuId = matchedMeta.kitsuId
+            if (matchedMeta.anilistId != null && matchedMeta.anilistId > 0) baseItem.anilistId = matchedMeta.anilistId
+            if (matchedMeta.malId != null && matchedMeta.malId > 0) baseItem.malId = matchedMeta.malId
+        if (matchedMeta.anilistId != null && matchedMeta.anilistId > 0) baseItem.anilistId = matchedMeta.anilistId
+        if (matchedMeta.malId != null && matchedMeta.malId > 0) baseItem.malId = matchedMeta.malId
 
             val s = baseItem.season ?: 1
             val e = baseItem.episode

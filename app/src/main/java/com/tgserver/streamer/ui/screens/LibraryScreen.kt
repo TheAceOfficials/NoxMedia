@@ -2889,6 +2889,62 @@ private fun ContentDetailsScreen(
                                     }
                                 }
                             }
+
+                            // AniList ID pill (anime only)
+                            val anilistId = group.anilistId ?: group.items.firstOrNull { (it.anilistId ?: 0) > 0 }?.anilistId
+                            if (anilistId != null && anilistId > 0) {
+                                Surface(
+                                    onClick = { showManageDbDialog = true },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFF101A2E),
+                                    border = BorderStroke(1.dp, Color(0x6638BDF8))
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("ANILIST", color = Color(0xFF38BDF8), fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                        Text(
+                                            text = "#$anilistId",
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+
+                            // MyAnimeList ID pill (anime only)
+                            val malId = group.malId ?: group.items.firstOrNull { (it.malId ?: 0) > 0 }?.malId
+                            if (malId != null && malId > 0) {
+                                Surface(
+                                    onClick = { showManageDbDialog = true },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFF141C33),
+                                    border = BorderStroke(1.dp, Color(0x662E51A2))
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("MAL", color = Color(0xFF7FA8E0), fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                        Text(
+                                            text = "#$malId",
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
