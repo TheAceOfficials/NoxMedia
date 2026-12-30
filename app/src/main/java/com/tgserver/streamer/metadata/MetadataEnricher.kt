@@ -1,7 +1,9 @@
 package com.tgserver.streamer.metadata
 
 import android.util.Log
+import com.google.gson.Gson
 import com.google.gson.JsonParser
+import com.google.gson.reflect.TypeToken
 import com.tgserver.streamer.data.model.MediaItem
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -9,7 +11,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "MetadataEnricher"
@@ -72,6 +76,11 @@ class MetadataEnricher {
             defaultInstance.clearCache()
         }
 
+        /** Enable the on-disk metadata cache (survives app restarts). */
+        fun initDiskCache(dir: File) {
+            defaultInstance.initDiskCache(dir)
+        }
+
         fun invalidateTitle(title: String) {
             defaultInstance.invalidateTitle(title)
         }
@@ -128,12 +137,117 @@ class MetadataEnricher {
     private val cache = ConcurrentHashMap<String, EnrichedMetadata>()
     private val showCache = ConcurrentHashMap<String, EnrichedMetadata>()
     private val runtimeCache = ConcurrentHashMap<String, Int>()
+    // Titles that matched nothing, remembered briefly so a rescan
+    // does not repeat five doomed provider lookups per file. Short
+    // TTL: a provider outage must not poison results for long.
+    private val negativeCache = ConcurrentHashMap<String, Long>()
+    private val entryTimes = ConcurrentHashMap<String, Long>()
+
+    // --- On-disk metadata cache ---
+    // In-memory caches died with the process, so every app restart
+    // re-asked TMDB/TVDB/AniList/Kitsu/Cinemeta for the same titles.
+    // Entries persist to one JSON file; keys already encode type,
+    // season/episode, year, anime channel, preference, provider
+    // mode and which API keys were present, so a settings change
+    // naturally misses instead of serving a stale match. Manual
+    // rematch goes through invalidateTitle, which purges disk too.
+    data class DiskEntry(val metadata: EnrichedMetadata?, val savedAt: Long)
+
+    @Volatile private var diskCacheFile: File? = null
+    @Volatile private var diskLoaded = false
+    private val diskExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "metadata-cache-writer").apply { isDaemon = true }
+    }
+    @Volatile private var savePending = false
+
+    fun initDiskCache(dir: File) {
+        if (diskLoaded) return
+        diskLoaded = true
+        val file = File(dir, "metadata_cache.json")
+        diskCacheFile = file
+        diskExecutor.execute {
+            try {
+                if (!file.exists()) return@execute
+                val type = object : TypeToken<Map<String, DiskEntry>>() {}.type
+                val entries: Map<String, DiskEntry> =
+                    Gson().fromJson(file.readText(), type) ?: return@execute
+                val now = System.currentTimeMillis()
+                val positiveTtl = 90L * 24 * 3600 * 1000
+                val negativeTtl = 7L * 24 * 3600 * 1000
+                entries.forEach { (key, entry) ->
+                    val age = now - entry.savedAt
+                    when {
+                        key.startsWith("c:") && entry.metadata != null && age < positiveTtl -> {
+                            cache.putIfAbsent(key.removePrefix("c:"), entry.metadata)
+                            entryTimes[key] = entry.savedAt
+                        }
+                        key.startsWith("s:") && entry.metadata != null && age < positiveTtl -> {
+                            showCache.putIfAbsent(key.removePrefix("s:"), entry.metadata)
+                            entryTimes[key] = entry.savedAt
+                        }
+                        key.startsWith("n:") && age < negativeTtl -> {
+                            negativeCache.putIfAbsent(key.removePrefix("n:"), entry.savedAt)
+                            entryTimes[key] = entry.savedAt
+                        }
+                    }
+                }
+                Log.d(TAG, "Metadata disk cache loaded: ${cache.size} items, ${showCache.size} shows, ${negativeCache.size} negatives")
+            } catch (e: Exception) {
+                Log.w(TAG, "Metadata disk cache load failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun scheduleDiskSave() {
+        val file = diskCacheFile ?: return
+        if (savePending) return
+        savePending = true
+        diskExecutor.execute {
+            try {
+                Thread.sleep(2000)
+                savePending = false
+                val now = System.currentTimeMillis()
+                val out = HashMap<String, DiskEntry>()
+                cache.forEach { (k, v) ->
+                    out["c:$k"] = DiskEntry(v, entryTimes["c:$k"] ?: now)
+                }
+                showCache.forEach { (k, v) ->
+                    out["s:$k"] = DiskEntry(v, entryTimes["s:$k"] ?: now)
+                }
+                negativeCache.forEach { (k, ts) ->
+                    out["n:$k"] = DiskEntry(null, ts)
+                }
+                // Cap size: drop oldest entries beyond 6000.
+                val capped = if (out.size > 6000) {
+                    out.entries.sortedByDescending { it.value.savedAt }
+                        .take(6000).associate { it.key to it.value }
+                } else out
+                val tmp = File(file.parentFile, file.name + ".tmp")
+                tmp.writeText(Gson().toJson(capped))
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (e: Exception) {
+                savePending = false
+                Log.w(TAG, "Metadata disk cache save failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun rememberPositive(prefix: String, key: String) {
+        entryTimes["$prefix:$key"] = System.currentTimeMillis()
+        scheduleDiskSave()
+    }
 
     fun clearCache() {
         cache.clear()
         showCache.clear()
         runtimeCache.clear()
         anilistCache.clear()
+        negativeCache.clear()
+        entryTimes.clear()
+        diskCacheFile?.let { runCatching { it.delete() } }
     }
 
     fun invalidateTitle(title: String) {
@@ -141,6 +255,9 @@ class MetadataEnricher {
         if (clean.isBlank()) return
         cache.keys.removeIf { it.lowercase().contains(clean) }
         showCache.keys.removeIf { it.lowercase().contains(clean) }
+        negativeCache.keys.removeIf { it.lowercase().contains(clean) }
+        entryTimes.keys.removeIf { it.lowercase().contains(clean) }
+        scheduleDiskSave()
     }
 
     fun fetchFullMetadataDetails(
@@ -545,15 +662,22 @@ class MetadataEnricher {
 
         val cleanYear = Regex("(?:^|[^0-9])((?:19|20)\\d{2})(?:[^0-9]|$)").find(item.year ?: "")?.groupValues?.get(1)
 
-        val cacheKey = "$queryTitle:${item.type}:${item.season}:${item.episode}:${cleanYear ?: ""}:${isAnimeChannel}:$animePreference:$animeProviderMode"
+        // Key-presence flags: a match found without a TMDB key must
+        // not shadow the better match available after adding one.
+        val keyFlags = "tmdb=${tmdbKey.isNotBlank()}:tvdb=${tvdbKey.isNotBlank()}"
+        val cacheKey = "$queryTitle:${item.type}:${item.season}:${item.episode}:${cleanYear ?: ""}:${isAnimeChannel}:$animePreference:$animeProviderMode:$keyFlags"
         cache[cacheKey]?.let { cached ->
             applyMetadata(item, cached)
             return
         }
+        negativeCache[cacheKey]?.let { ts ->
+            if (System.currentTimeMillis() - ts < 7L * 24 * 3600 * 1000) return
+            negativeCache.remove(cacheKey)
+        }
 
         // Fast path for series: If show metadata is already cached, reuse it!
         // Show cache key includes cleanYear to prevent cross-show pollution (e.g. Kingdom 2012 Anime vs Kingdom 2007 British series)
-        val showKey = "${queryTitle.lowercase()}:${item.type}:${cleanYear ?: ""}"
+        val showKey = "${queryTitle.lowercase()}:${item.type}:${cleanYear ?: ""}:$isAnimeChannel:$animePreference:$animeProviderMode:$keyFlags"
         if (item.type == "series") {
             showCache[showKey]?.let { cachedShow ->
                 var epTitle: String? = null
@@ -592,6 +716,7 @@ class MetadataEnricher {
                     episodeThumbnailUrl = epThumb ?: cachedShow.episodeThumbnailUrl
                 )
                 cache[cacheKey] = enriched
+                rememberPositive("c", cacheKey)
                 applyMetadata(item, enriched)
                 return
             }
@@ -647,10 +772,16 @@ class MetadataEnricher {
 
         if (result != null) {
             cache[cacheKey] = result
+            rememberPositive("c", cacheKey)
             if (item.type == "series") {
                 showCache[showKey] = result
+                rememberPositive("s", showKey)
             }
             applyMetadata(item, result)
+        } else {
+            negativeCache[cacheKey] = System.currentTimeMillis()
+            entryTimes["n:$cacheKey"] = System.currentTimeMillis()
+            scheduleDiskSave()
         }
     }
 

@@ -266,6 +266,8 @@ class TelegramClientManager(private val context: Context) {
 
     init {
         StreamLog.init(context)
+        metadataEnricher.initDiskCache(context.filesDir)
+        MetadataEnricher.initDiskCache(context.filesDir)
         loadSession()
         loadChannels()
         CoroutineScope(Dispatchers.IO).launch {
