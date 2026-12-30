@@ -102,41 +102,88 @@ import java.util.concurrent.TimeUnit
 // Authentic Nothing Ndot Dot-Matrix Font
 private val NdotFont = FontFamily(Font(R.font.ndot))
 
-// Smart poster URL optimizer: seamlessly upgrades lower resolution URLs from TMDB/TVDB/Kitsu
-// so existing and incoming library items load crystal clear HD posters without manual database re-scans.
-fun optimizePosterUrl(url: String?): String? {
-    if (url.isNullOrBlank()) return null
-    var optimized = url.trim()
+/**
+ * Display-size buckets for poster/backdrop loading. The library grid used to
+ * request and decode full w780 posters for ~170dp cards, so each decoded
+ * bitmap cost ~3.6 MB of RAM and the memory cache held only a handful.
+ * Grid/card/thumbnail surfaces now fetch and decode only what they show;
+ * the detail zoom keeps w780 and the hero backdrop keeps a large image.
+ */
+enum class PosterSize(val targetWidthPx: Int) {
+    THUMBNAIL(185),
+    CARD(342),
+    GRID(500),
+    DETAIL(780),
+    HERO(1280)
+}
 
-    // 1. TMDB: Upgrade lower resolutions (w92, w154, w185, w342, w500) to w780.
-    // w780 is the optimal HD sweet spot: crystal sharp on mobile/tablet/TV displays while loading almost instantly (~100-150KB WebP/JPEG).
-    if (optimized.contains("image.tmdb.org/t/p/")) {
-        optimized = optimized.replace(Regex("/t/p/(?:w92|w154|w185|w342|w500)/"), "/t/p/w780/")
+/**
+ * Rewrites a known provider URL to the variant that matches [size].
+ * Unknown providers are returned unchanged; the decode step still
+ * downsamples them, and the caller falls back to the original URL if a
+ * rewritten variant does not exist.
+ */
+fun sizedPosterUrl(url: String?, size: PosterSize): String? {
+    if (url.isNullOrBlank()) return null
+    var sized = url.trim()
+
+    if (sized.contains("image.tmdb.org/t/p/")) {
+        val variant = when (size) {
+            PosterSize.THUMBNAIL -> "w185"
+            PosterSize.CARD -> "w342"
+            PosterSize.GRID -> "w500"
+            PosterSize.DETAIL -> "w780"
+            PosterSize.HERO -> "w1280"
+        }
+        sized = sized.replace(Regex("/t/p/(?:w\d+|original)/"), "/t/p/$variant/")
     }
 
-    // 2. TheTVDB: Upgrade thumbnail suffixes (_t.jpg or _cache) to full resolution artwork
-    if (optimized.contains("artworks.thetvdb.com")) {
-        if (optimized.endsWith("_t.jpg")) {
-            optimized = optimized.replace(Regex("_t\\.jpg$"), ".jpg")
-        } else if (optimized.contains("/_cache/")) {
-            optimized = optimized.replace("/_cache/", "/")
+    if (sized.contains("kitsu.io") || sized.contains("kitsu.app")) {
+        sized = when (size) {
+            PosterSize.THUMBNAIL -> sized
+                .replace("/large.", "/small.")
+                .replace("/medium.", "/small.")
+                .replace("/original.", "/small.")
+            PosterSize.CARD, PosterSize.GRID -> sized
+                .replace("/large.", "/medium.")
+                .replace("/original.", "/medium.")
+            PosterSize.DETAIL, PosterSize.HERO -> sized
+                .replace("/medium.", "/large.")
+                .replace("/small.", "/large.")
+                .replace("/tiny.", "/large.")
         }
     }
 
-    // 3. Kitsu Anime: Upgrade medium/small/tiny thumbnails to large for crisp anime art
-    if (optimized.contains("kitsu.io")) {
-        optimized = optimized
-            .replace("/medium.", "/large.")
-            .replace("/small.", "/large.")
-            .replace("/tiny.", "/large.")
+    if (sized.contains("images.metahub.space/poster/")) {
+        sized = when (size) {
+            PosterSize.THUMBNAIL, PosterSize.CARD ->
+                sized.replace("/poster/medium/", "/poster/small/")
+            else -> sized.replace("/poster/small/", "/poster/medium/")
+        }
     }
 
-    // 4. Cinemeta / Metahub: Upgrade small to medium
-    if (optimized.contains("images.metahub.space/poster/small/")) {
-        optimized = optimized.replace("/poster/small/", "/poster/medium/")
-    }
+    // TheTVDB artwork has no reliable size variant in the stored URL, so it
+    // is fetched as-is and downsampled at decode time instead.
+    return sized
+}
 
-    return optimized
+/**
+ * Decodes [bytes] downsampled so the bitmap is no wider than roughly
+ * [targetWidthPx]. Keeps ARGB_8888 colour fidelity; only the pixel count
+ * shrinks, which is what bounds RAM on low-end and 32-bit devices.
+ */
+fun decodeBitmapDownsampled(bytes: ByteArray, targetWidthPx: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sampleSize = 1
+    while (bounds.outWidth / (sampleSize * 2) >= targetWidthPx && bounds.outWidth > 0) {
+        sampleSize *= 2
+    }
+    val options = BitmapFactory.Options().apply {
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+        inSampleSize = sampleSize
+    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
 
 // In-memory poster and backdrop cache with safe heap sizing (avoids OOM, caches up to 64MB of decoded bitmaps)
@@ -187,22 +234,26 @@ fun RemoteImage(
     contentDescription: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
-    isSeries: Boolean = false
+    isSeries: Boolean = false,
+    size: PosterSize = PosterSize.GRID
 ) {
     val context = LocalContext.current.applicationContext
     val client = remember(context) { getImageHttpClient(context) }
-    var bitmap by remember(url) { mutableStateOf<ImageBitmap?>(null) }
-    var isLoading by remember(url) { mutableStateOf(false) }
+    var bitmap by remember(url, size) { mutableStateOf<ImageBitmap?>(null) }
+    var isLoading by remember(url, size) { mutableStateOf(false) }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(url, size) {
         if (url.isNullOrBlank()) {
             bitmap = null
             return@LaunchedEffect
         }
-        val targetUrl = optimizePosterUrl(url) ?: url
+        val targetUrl = sizedPosterUrl(url, size) ?: url
+        // One cache entry per (size, URL). The same bitmap used to be stored
+        // under both the optimized and the original URL, so the LruCache
+        // counted it twice and evicted other posters early.
+        val cacheKey = "${size.name}:$targetUrl"
 
-        // Check memory cache: either optimized URL or original URL
-        val cached = ImageMemoryCache.get(targetUrl) ?: ImageMemoryCache.get(url)
+        val cached = ImageMemoryCache.get(cacheKey)
         if (cached != null) {
             bitmap = cached
             return@LaunchedEffect
@@ -224,11 +275,7 @@ fun RemoteImage(
                             if (resp.isSuccessful) {
                                 val bytes = resp.body?.bytes()
                                 if (bytes != null && bytes.isNotEmpty()) {
-                                    // Use ARGB_8888 for full 32-bit color fidelity (eliminates 16-bit color banding/blur)
-                                    val options = BitmapFactory.Options().apply {
-                                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                                    }
-                                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                                    val decoded = decodeBitmapDownsampled(bytes, size.targetWidthPx)
                                     if (decoded != null) {
                                         loadedBmp = decoded.asImageBitmap()
                                     }
@@ -241,10 +288,7 @@ fun RemoteImage(
 
                 if (loadedBmp != null) {
                     val finalBmp = loadedBmp!!
-                    ImageMemoryCache.put(targetUrl, finalBmp)
-                    if (targetUrl != url) {
-                        ImageMemoryCache.put(url, finalBmp)
-                    }
+                    ImageMemoryCache.put(cacheKey, finalBmp)
                     withContext(Dispatchers.Main) {
                         bitmap = finalBmp
                     }
@@ -1945,7 +1989,7 @@ private fun RemoteLogoOrTitle(
             logoFailed = true
             return@LaunchedEffect
         }
-        val cached = ImageMemoryCache.get(logoUrl)
+        val cached = ImageMemoryCache.get("logo:$logoUrl")
         if (cached != null) {
             bitmap = cached
             logoLoaded = true
@@ -1960,14 +2004,12 @@ private fun RemoteLogoOrTitle(
                     .build()
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        resp.body?.byteStream()?.use { stream ->
-                            val options = BitmapFactory.Options().apply {
-                                inPreferredConfig = Bitmap.Config.ARGB_8888
-                            }
-                            val decoded = BitmapFactory.decodeStream(stream, null, options)
+                        val bytes = resp.body?.bytes()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            val decoded = decodeBitmapDownsampled(bytes, 720)
                             if (decoded != null) {
                                 val imgBmp = decoded.asImageBitmap()
-                                ImageMemoryCache.put(logoUrl, imgBmp)
+                                ImageMemoryCache.put("logo:$logoUrl", imgBmp)
                                 withContext(Dispatchers.Main) {
                                     bitmap = imgBmp
                                     logoLoaded = true
@@ -2174,7 +2216,8 @@ private fun ContentDetailsScreen(
                             .aspectRatio(2f / 3f)
                             .clip(RoundedCornerShape(16.dp))
                             .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp)),
-                        contentScale = ContentScale.Crop
+                        contentScale = ContentScale.Crop,
+                        size = PosterSize.DETAIL
                     )
                 }
             }
@@ -2210,7 +2253,8 @@ private fun ContentDetailsScreen(
                     url = heroImageUrl,
                     contentDescription = group.title,
                     modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    contentScale = ContentScale.Crop,
+                    size = PosterSize.HERO
                 )
             } else {
                 Box(
@@ -3258,7 +3302,8 @@ private fun EpisodeGroupAccordionRow(
                         contentDescription = epTitle,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
-                        isSeries = true
+                        isSeries = true,
+                        size = PosterSize.CARD
                     )
 
                     // If hidden, show red overlay
@@ -3517,7 +3562,8 @@ private fun MovieStreamItemRow(
                         contentDescription = item.fileName,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
-                        isSeries = false
+                        isSeries = false,
+                        size = PosterSize.CARD
                     )
 
                     val res = detectItemResolution(item)
@@ -4413,7 +4459,8 @@ private fun CandidateCard(
                 modifier = Modifier
                     .width(42.dp)
                     .height(60.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(6.dp)),
+                size = PosterSize.THUMBNAIL
             )
 
             Column(
@@ -5867,7 +5914,8 @@ private fun MergeCandidateRow(
                 modifier = Modifier
                     .width(38.dp)
                     .height(54.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(6.dp)),
+                size = PosterSize.THUMBNAIL
             )
 
             Column(

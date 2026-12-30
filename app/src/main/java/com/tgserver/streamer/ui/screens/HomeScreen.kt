@@ -799,7 +799,8 @@ private fun RecentMediaCard(
                 url = group.posterUrl,
                 contentDescription = group.title,
                 isSeries = group.type == "series" || group.type == "anime",
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                size = PosterSize.CARD
             )
 
             // Episode count badge if series/anime

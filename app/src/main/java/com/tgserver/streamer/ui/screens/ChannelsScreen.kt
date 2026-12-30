@@ -2347,7 +2347,8 @@ private fun ManualMatchCandidateDialog(
                                         modifier = Modifier
                                             .width(42.dp)
                                             .height(60.dp)
-                                            .clip(RoundedCornerShape(6.dp))
+                                            .clip(RoundedCornerShape(6.dp)),
+                                        size = PosterSize.THUMBNAIL
                                     )
 
                                     Column(

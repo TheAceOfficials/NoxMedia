@@ -825,7 +825,8 @@ fun CatalogEditorSheet(
                                                             RemoteImage(
                                                                 url = if (selectedPersonProfilePath!!.startsWith("http")) selectedPersonProfilePath else "https://image.tmdb.org/t/p/w185$selectedPersonProfilePath",
                                                                 contentDescription = selectedPersonName,
-                                                                modifier = Modifier.fillMaxSize()
+                                                                modifier = Modifier.fillMaxSize(),
+                                                                size = PosterSize.THUMBNAIL
                                                             )
                                                         }
                                                     } else {
@@ -954,7 +955,8 @@ fun CatalogEditorSheet(
                                                                         RemoteImage(
                                                                             url = p.fullProfileUrl,
                                                                             contentDescription = p.name,
-                                                                            modifier = Modifier.fillMaxSize()
+                                                                            modifier = Modifier.fillMaxSize(),
+                                                                            size = PosterSize.THUMBNAIL
                                                                         )
                                                                     }
                                                                 } else {
@@ -1015,7 +1017,8 @@ fun CatalogEditorSheet(
                                                             RemoteImage(
                                                                 url = if (selectedStudioLogoPath!!.startsWith("http")) selectedStudioLogoPath else "https://image.tmdb.org/t/p/w185$selectedStudioLogoPath",
                                                                 contentDescription = selectedStudioName,
-                                                                modifier = Modifier.fillMaxSize()
+                                                                modifier = Modifier.fillMaxSize(),
+                                                                size = PosterSize.THUMBNAIL
                                                             )
                                                         }
                                                     } else {
@@ -1147,7 +1150,8 @@ fun CatalogEditorSheet(
                                                                         RemoteImage(
                                                                             url = c.fullLogoUrl,
                                                                             contentDescription = c.name,
-                                                                            modifier = Modifier.fillMaxSize()
+                                                                            modifier = Modifier.fillMaxSize(),
+                                                                            size = PosterSize.THUMBNAIL
                                                                         )
                                                                     }
                                                                 } else {
