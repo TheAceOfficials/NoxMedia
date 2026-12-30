@@ -99,26 +99,70 @@ async def _safe_session_send(self, data, wait_response=True, timeout=Session.WAI
 
 Session.send = _safe_session_send
 
+def _auth_log(msg: str, level: str = "I"):
+    # Diagnostic trail for the login flow. Never pass credentials, the
+    # phone number, codes or passwords here — stage names and exception
+    # types only, so a user can safely share the log file.
+    try:
+        _log_stream(f"[Auth] {msg}", level)
+    except Exception:
+        print(f"[{level}/tg_bridge] [Auth] {msg}", flush=True)
+
+def _normalize_phone(raw: str) -> str:
+    # Accept the formats people actually type: spaces, dashes, brackets,
+    # dots and the 00 international prefix. Returns "" when the result
+    # is not a plausible international number.
+    cleaned = re.sub(r"[\s\-().]", "", (raw or "").strip())
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    if not re.fullmatch(r"\+\d{7,15}", cleaned):
+        return ""
+    return cleaned
+
 def _format_auth_error(e: Exception) -> str:
-    msg = str(e)
+    # This must NEVER return an empty string. A blank error reached the
+    # UI as an icon-only toast for a user whose login failed before the
+    # OTP page (30 Dec 2026): several exceptions on this path — notably
+    # asyncio/concurrent TimeoutError — stringify to "". Every branch
+    # below ends in a non-empty, human-readable message that still names
+    # the exception type so a screenshot alone is diagnosable.
+    msg = str(e).strip()
+    name = type(e).__name__
     if "SEND_CODE_UNAVAILABLE" in msg:
-        return "SMS delivery is currently not available for this session. Please check your official Telegram app."
+        return "Telegram could not deliver a code right now (SEND_CODE_UNAVAILABLE). Check the official Telegram app service chat, wait a few minutes, then try once more."
+    if "PHONE_NUMBER_FLOOD" in msg:
+        return "Too many code requests for this number (PHONE_NUMBER_FLOOD). Telegram has temporarily blocked new codes — wait several hours before trying again."
+    if "API_ID_INVALID" in msg or "API_ID_PUBLISHED_FLOOD" in msg:
+        return "Telegram rejected the API ID / API hash (API_ID_INVALID). Re-copy both from my.telegram.org exactly, with no extra spaces."
     if "PHONE_CODE_EXPIRED" in msg:
         return "Verification code expired. Please request a new code."
     if "PHONE_CODE_INVALID" in msg:
         return "Invalid confirmation code. Please check and re-enter."
+    if "PHONE_NUMBER_INVALID" in msg:
+        return "Invalid phone number. Include country code (e.g. +91...)."
+    if "PHONE_NUMBER_BANNED" in msg:
+        return "This phone number is banned from Telegram."
     if "PHONE_NUMBER_APP_SIGNUP_FORBIDDEN" in msg:
         return "Telegram requires you to register on the official Telegram app first."
     if "AUTH_KEY_UNREGISTERED" in msg or "SESSION_REVOKED" in msg:
         return "Session expired. Please request a new code."
-    if "FLOOD_WAIT" in msg:
+    if "FLOOD_WAIT" in msg or name == "FloodWait":
         # e.value holds the real wait; regex on the message picks up the 420 error code
         sec = getattr(e, "value", None)
-        return f"Too many attempts. Please wait {sec if isinstance(sec, int) and sec > 0 else 'some'} seconds."
+        return f"Too many attempts. Please wait {sec if isinstance(sec, int) and sec > 0 else 'some'} seconds before trying again. Repeated requests make the wait longer."
+    if isinstance(e, TimeoutError) or name in ("TimeoutError", "CancelledError"):
+        return f"Timed out talking to Telegram ({name}). Check your connection, disable VPN/private DNS if used, and try once more. If it keeps failing, share the app log."
+    if isinstance(e, OSError):
+        detail = msg or getattr(e, "strerror", "") or "connection failed"
+        errno = getattr(e, "errno", None)
+        suffix = f", errno {errno}" if errno else ""
+        return f"Network error reaching Telegram ({name}{suffix}): {detail}"
     # Strip raw MTProto noise: 'Telegram says: [400 Bad Request] - [400 ...]'
     clean = re.sub(r'Telegram says: \[\d+ [^\]]+\] - \[\d+ ([^\]]+)\]', r'\1', msg)
     clean = re.sub(r'\(caused by "[^"]+"\)', '', clean).strip()
-    return clean if clean else msg
+    if clean:
+        return f"{clean} ({name})" if name not in clean else clean
+    return f"Login failed with an unexpected error ({name}). Please share the app log so this can be diagnosed."
 
 # Global persistent client instances
 _auth_client = None
@@ -448,53 +492,80 @@ def run_async(coro, timeout=30):
 
 def send_code(api_id: int, api_hash: str, phone_number: str) -> str:
     global _auth_client, _auth_state
-    
-    clean_phone = phone_number.strip().replace(" ", "")
+
+    clean_phone = _normalize_phone(phone_number)
+    if not clean_phone:
+        _auth_log("send_code rejected: phone number not in international format", "W")
+        return json.dumps({"status": "error", "error": "Enter the phone number in international format with country code (e.g. +91 98765 43210)."})
+    clean_hash = re.sub(r"\s+", "", (api_hash or ""))
+    if int(api_id) <= 0 or len(clean_hash) < 20:
+        _auth_log("send_code rejected: API credentials missing or malformed", "W")
+        return json.dumps({"status": "error", "error": "API ID / API hash look incomplete. Re-copy both from my.telegram.org."})
     _auth_state["api_id"] = int(api_id)
-    _auth_state["api_hash"] = api_hash.strip()
+    _auth_state["api_hash"] = clean_hash
     _auth_state["phone"] = clean_phone
-    
+    _auth_log(f"send_code started (phone_len={len(clean_phone)}, api_id_digits={len(str(int(api_id)))})")
+
     async def _async_send():
         global _auth_client
-        # Disconnect any existing auth client cleanly
-        if _auth_client is not None:
+        # Stage tracking: a failure while CONNECTING (before the code
+        # request reaches Telegram) is safe to retry once with a fresh
+        # client. A failure after send_code was invoked is not retried,
+        # because the first code may already be on its way.
+        last_error = None
+        for attempt in (1, 2):
+            stage = "disconnect_old"
             try:
-                if _auth_client.is_connected:
-                    await _auth_client.disconnect()
-            except Exception:
-                pass
-
-        # Use Pyrogram defaults for app_version/device_model/system_version
-        # Custom values cause Telegram to silently block OTP delivery
-        _auth_client = Client(
-            ":memory:",
-            api_id=_auth_state["api_id"],
-            api_hash=_auth_state["api_hash"],
-            in_memory=True
-        )
-        await _auth_client.connect()
-        sent_code = await _auth_client.send_code(clean_phone)
-        _auth_state["phone_code_hash"] = sent_code.phone_code_hash
-        sent_type = getattr(sent_code.type, "name", str(sent_code.type))
-        next_type = getattr(sent_code.next_type, "name", str(sent_code.next_type)) if getattr(sent_code, "next_type", None) else ""
-        return {
-            "status": "success",
-            "phone_code_hash": sent_code.phone_code_hash,
-            "timeout": getattr(sent_code, "timeout", 60),
-            "type": sent_type,
-            "next_type": next_type
-        }
+                if _auth_client is not None:
+                    try:
+                        if _auth_client.is_connected:
+                            await _auth_client.disconnect()
+                    except Exception:
+                        pass
+                stage = "create_client"
+                # Use Pyrogram defaults for app_version/device_model/system_version
+                # Custom values cause Telegram to silently block OTP delivery
+                _auth_client = Client(
+                    ":memory:",
+                    api_id=_auth_state["api_id"],
+                    api_hash=_auth_state["api_hash"],
+                    in_memory=True
+                )
+                stage = "connect"
+                _auth_log(f"connecting to Telegram (attempt {attempt})")
+                await _auth_client.connect()
+                dc_id = getattr(getattr(_auth_client, "session", None), "dc_id", "?")
+                _auth_log(f"connected (dc={dc_id}), requesting code")
+                stage = "send_code"
+                sent_code = await _auth_client.send_code(clean_phone)
+                _auth_state["phone_code_hash"] = sent_code.phone_code_hash
+                sent_type = getattr(sent_code.type, "name", str(sent_code.type))
+                next_type = getattr(sent_code.next_type, "name", str(sent_code.next_type)) if getattr(sent_code, "next_type", None) else ""
+                timeout = getattr(sent_code, "timeout", 60)
+                _auth_log(f"code requested ok (type={sent_type}, next_type={next_type or 'none'}, timeout={timeout})")
+                return {
+                    "status": "success",
+                    "phone_code_hash": sent_code.phone_code_hash,
+                    "timeout": timeout,
+                    "type": sent_type,
+                    "next_type": next_type
+                }
+            except Exception as e:
+                last_error = e
+                _auth_log(f"send_code failed at stage={stage} attempt={attempt}: {type(e).__name__}: {str(e).strip() or '(empty message)'}", "E")
+                _auth_log("traceback:\n" + traceback.format_exc(), "E")
+                retryable = stage in ("create_client", "connect") and isinstance(e, (TimeoutError, OSError))
+                if attempt == 1 and retryable:
+                    _auth_log("retrying once with a fresh client (failure was before the code request)", "W")
+                    continue
+                raise
+        raise last_error  # pragma: no cover - loop always returns or raises
 
     try:
-        res = run_async(_async_send(), timeout=30)
+        res = run_async(_async_send(), timeout=45)
         return json.dumps(res)
-    except errors.FloodWait as e:
-        return json.dumps({"status": "error", "error": f"Too many attempts. Please wait {e.value} seconds."})
-    except errors.PhoneNumberInvalid:
-        return json.dumps({"status": "error", "error": "Invalid phone number. Include country code (e.g. +91...)"})
-    except errors.PhoneNumberBanned:
-        return json.dumps({"status": "error", "error": "This phone number is banned from Telegram."})
     except Exception as e:
+        _auth_log(f"send_code error surfaced to UI: {type(e).__name__}", "E")
         return json.dumps({"status": "error", "error": _format_auth_error(e)})
 
 def resend_code() -> str:
@@ -509,8 +580,10 @@ def resend_code() -> str:
             try:
                 await _auth_client.connect()
             except Exception as e:
-                return {"status": "error", "error": f"Could not reconnect: {e}"}
+                _auth_log(f"resend reconnect failed: {type(e).__name__}", "E")
+                return {"status": "error", "error": "Could not reconnect: " + _format_auth_error(e)}
 
+        _auth_log("resend_code requested")
         res = await _auth_client.resend_code(
             _auth_state["phone"],
             _auth_state["phone_code_hash"]
@@ -527,11 +600,12 @@ def resend_code() -> str:
         }
 
     try:
-        res = run_async(_async_resend(), timeout=30)
+        res = run_async(_async_resend(), timeout=45)
+        if res.get("status") == "success":
+            _auth_log(f"resend ok (type={res.get('type')}, next_type={res.get('next_type') or 'none'}, timeout={res.get('timeout')})")
         return json.dumps(res)
-    except errors.FloodWait as e:
-        return json.dumps({"status": "error", "error": f"Please wait {e.value} seconds before requesting a new code."})
     except Exception as e:
+        _auth_log(f"resend_code failed: {type(e).__name__}: {str(e).strip() or '(empty message)'}", "E")
         return json.dumps({"status": "error", "error": _format_auth_error(e)})
 
 async def _download_user_avatar(client: Client, user, target_path: str = "") -> str:
@@ -593,6 +667,7 @@ def verify_code(code: str, target_avatar_path: str = "") -> str:
             return {"status": "error", "error": "Session expired. Please request a new code."}
             
         clean_code = code.strip()
+        _auth_log("verify_code submitted")
         user = await _auth_client.sign_in(
             _auth_state["phone"],
             _auth_state["phone_code_hash"],
@@ -615,6 +690,7 @@ def verify_code(code: str, target_avatar_path: str = "") -> str:
         res = run_async(_async_verify(), timeout=30)
         return json.dumps(res)
     except errors.SessionPasswordNeeded:
+        _auth_log("verify_code ok, 2FA password required")
         return json.dumps({"status": "2fa_required", "message": "2-Step verification password required"})
     except errors.PhoneCodeInvalid:
         return json.dumps({"status": "error", "error": "Invalid verification code. Please check and re-enter."})
@@ -631,6 +707,7 @@ def check_password(password: str, target_avatar_path: str = "") -> str:
         if not _auth_client or not _auth_client.is_connected:
             return {"status": "error", "error": "Session expired. Please request a new code."}
             
+        _auth_log("2FA password submitted")
         user = await _auth_client.check_password(password.strip())
         session_str = await _auth_client.export_session_string()
         photo_path = await _download_user_avatar(_auth_client, user, target_avatar_path)
