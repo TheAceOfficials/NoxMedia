@@ -136,6 +136,10 @@ class TelegramClientManager(private val context: Context) {
 
     private val _codeDeliveryType = MutableStateFlow("APP")
     val codeDeliveryType: StateFlow<String> = _codeDeliveryType.asStateFlow()
+    private val _codeNextType = MutableStateFlow("")
+    val codeNextType: StateFlow<String> = _codeNextType.asStateFlow()
+    private val _codeTimeoutSeconds = MutableStateFlow(60)
+    val codeTimeoutSeconds: StateFlow<Int> = _codeTimeoutSeconds.asStateFlow()
 
     fun getApiId(): Int = _apiCredentials.value.first
     fun getApiHash(): String = _apiCredentials.value.second
@@ -1548,47 +1552,52 @@ class TelegramClientManager(private val context: Context) {
 
     suspend fun sendLoginCode(phoneNumber: String): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val cleanPhone = phoneNumber.replace(Regex("[^0-9+]"), "").trim()
-            if (cleanPhone.length < 8 || !cleanPhone.startsWith("+")) {
-                return@withContext Result.failure(IllegalArgumentException("Please enter phone number with country code (e.g. +91...)"))
-            }
+            val cleanPhone = LoginLogic.normalizePhone(phoneNumber)
+                ?: return@withContext Result.failure(
+                    IllegalArgumentException("Enter the phone number in international format with country code (e.g. +91 98765 43210)")
+                )
 
             val apiId = getApiId()
-            val apiHash = getApiHash()
-            if (apiId <= 0 || apiHash.isBlank()) {
+            val apiHash = getApiHash().replace(Regex("\s+"), "")
+            if (apiId <= 0 || apiHash.length < 20) {
                 return@withContext Result.failure(IllegalStateException("API ID and API HASH are required. Please configure them first."))
             }
 
             val bridge = getPyBridge()
                 ?: return@withContext Result.failure(IllegalStateException("Python runtime could not be started"))
 
-            val jsonStr = bridge.callAttr("send_code", apiId, apiHash, cleanPhone).toString()
+            // Remember the DC that worked last time: a fresh Pyrogram
+            // session defaults to DC2, which some ISPs cannot reach.
+            val preferredDc = prefs.getInt("tg_auth_dc", 0)
+            StreamLog.i(TAG, "[Auth] send code requested (preferredDc=$preferredDc)")
+            val jsonStr = bridge.callAttr("send_code", apiId, apiHash, cleanPhone, preferredDc).toString()
             val json = JSONObject(jsonStr)
 
             if (json.optString("status") == "success") {
                 val hash = json.optString("phone_code_hash")
-                val codeType = json.optString("type", "")
+                val codeType = LoginLogic.deliveryType(json.optString("type", ""))
+                _codeDeliveryType.value = codeType
+                _codeNextType.value = json.optString("next_type", "")
+                _codeTimeoutSeconds.value = json.optInt("timeout", 60).coerceIn(5, 300)
+                val dcId = json.optInt("dc_id", 0)
+                if (dcId > 0) prefs.edit().putInt("tg_auth_dc", dcId).apply()
                 val updated = _sessionState.value.copy(
                     phoneNumber = cleanPhone,
                     phoneCodeHash = hash,
                     lastError = null
                 )
                 saveSession(updated)
-                val isApp = codeType.equals("APP", ignoreCase = true) || codeType.contains("App", ignoreCase = true)
-                val isSms = codeType.equals("SMS", ignoreCase = true) || codeType.contains("Sms", ignoreCase = true)
-                _codeDeliveryType.value = if (isSms) "SMS" else "APP"
-                val deliveryMsg = when {
-                    isApp -> "Code sent to your Telegram app (check service chat)"
-                    isSms -> "Code sent via SMS to $cleanPhone"
-                    else -> "Code sent to $cleanPhone"
-                }
-                Result.success(deliveryMsg)
+                StreamLog.i(TAG, "[Auth] code sent (dc=$dcId, type=$codeType, next=${_codeNextType.value}, timeout=${_codeTimeoutSeconds.value})")
+                Result.success(LoginLogic.deliveryMessage(codeType))
             } else {
-                val err = json.optString("error", "Failed to send code")
+                val err = LoginLogic.errorMessage(json.optString("error", ""), "Failed to send code")
+                StreamLog.e(TAG, "[Auth] send code failed: $err")
                 Result.failure(Exception(err))
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            val err = LoginLogic.errorMessage(e, "Failed to send code")
+            StreamLog.e(TAG, "[Auth] send code exception: $err", e)
+            Result.failure(Exception(err))
         }
     }
 
@@ -1602,26 +1611,26 @@ class TelegramClientManager(private val context: Context) {
             val bridge = getPyBridge()
                 ?: return@withContext Result.failure(IllegalStateException("Python runtime could not be started"))
 
+            StreamLog.i(TAG, "[Auth] resend code requested")
             val jsonStr = bridge.callAttr("resend_code").toString()
             val json = JSONObject(jsonStr)
 
             if (json.optString("status") == "success") {
-                val codeType = json.optString("type", "")
-                val isApp = codeType.equals("APP", ignoreCase = true) || codeType.contains("App", ignoreCase = true)
-                val isSms = codeType.equals("SMS", ignoreCase = true) || codeType.contains("Sms", ignoreCase = true)
-                _codeDeliveryType.value = if (isSms) "SMS" else "APP"
-                val deliveryMsg = when {
-                    isSms -> "Code re-sent via SMS"
-                    isApp -> "Code re-sent to your Telegram app"
-                    else -> "Code re-sent successfully"
-                }
-                Result.success(deliveryMsg)
+                val codeType = LoginLogic.deliveryType(json.optString("type", ""))
+                _codeDeliveryType.value = codeType
+                _codeNextType.value = json.optString("next_type", "")
+                _codeTimeoutSeconds.value = json.optInt("timeout", 60).coerceIn(5, 300)
+                StreamLog.i(TAG, "[Auth] code re-sent (type=$codeType, next=${_codeNextType.value}, timeout=${_codeTimeoutSeconds.value})")
+                Result.success(LoginLogic.deliveryMessage(codeType, resent = true) + ". The previous code may no longer work.")
             } else {
-                val err = json.optString("error", "Failed to resend code")
+                val err = LoginLogic.errorMessage(json.optString("error", ""), "Failed to resend code")
+                StreamLog.e(TAG, "[Auth] resend failed: $err")
                 Result.failure(Exception(err))
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            val err = LoginLogic.errorMessage(e, "Failed to resend code")
+            StreamLog.e(TAG, "[Auth] resend exception: $err", e)
+            Result.failure(Exception(err))
         }
     }
 
@@ -1707,13 +1716,7 @@ class TelegramClientManager(private val context: Context) {
         }
     }
 
-    fun validatePhoneNumber(phone: String): String? {
-        val clean = phone.replace(Regex("[^0-9+]"), "").trim()
-        if (clean.isBlank()) return "Phone number cannot be empty"
-        if (!clean.startsWith("+")) return "Phone must include country code starting with + (e.g. +91...)"
-        if (clean.length < 8) return "Phone number is too short"
-        return null
-    }
+    fun validatePhoneNumber(phone: String): String? = LoginLogic.phoneError(phone)
 
     suspend fun loginWithWebSession(firstName: String, username: String, userId: Long, sessionStr: String): Result<AuthSession> = withContext(Dispatchers.IO) {
         importSessionString(sessionStr)

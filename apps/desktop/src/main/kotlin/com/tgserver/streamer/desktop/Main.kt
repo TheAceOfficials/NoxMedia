@@ -381,15 +381,17 @@ private fun DesktopApp() {
                                             addProperty("apiHash", DesktopStore.account.apiHash)
                                             addProperty("phone", DesktopStore.account.phone)
                                         }
+                                        // 100s: login may fall back across
+                                        // Telegram DCs if one is unreachable.
                                         val result = sidecar.call(
-                                            "send_code", params, timeoutSeconds = 60,
+                                            "send_code", params, timeoutSeconds = 100,
                                         )
                                         if (result.str("status") == "success") {
                                             "Login code sent to " +
                                                 "${DesktopStore.account.phone}. Enter it below."
                                         } else {
-                                            "Error: " +
-                                                result.str("error", "Could not send code")
+                                            "Error: " + result.str("error")
+                                                .ifBlank { "Could not send code. Please share the app log." }
                                         }
                                     }
                                 }
@@ -403,8 +405,8 @@ private fun DesktopApp() {
                                         if (result.str("status") == "success") {
                                             "Login code resent."
                                         } else {
-                                            "Error: " +
-                                                result.str("error", "Could not resend code")
+                                            "Error: " + result.str("error")
+                                                .ifBlank { "Could not resend code. Please share the app log." }
                                         }
                                     }
                                 }

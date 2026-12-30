@@ -51,6 +51,7 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.sp
 import com.tgserver.streamer.R
 import com.tgserver.streamer.theme.*
+import com.tgserver.streamer.telegram.LoginLogic
 import com.tgserver.streamer.ui.MainAppViewModel
 import com.tgserver.streamer.ui.components.*
 
@@ -70,13 +71,16 @@ fun TelegramLoginScreen(viewModel: MainAppViewModel) {
     val isVerifyingCode by viewModel.isVerifyingCode.collectAsState()
     val codeSentSuccess by viewModel.codeSentSuccess.collectAsState()
     val codeDeliveryType by viewModel.codeDeliveryType.collectAsState()
+    val codeNextType by viewModel.codeNextType.collectAsState()
+    val codeTimeoutSeconds by viewModel.codeTimeoutSeconds.collectAsState()
+    val authError by viewModel.authError.collectAsState()
     val is2FARequired by viewModel.is2FARequired.collectAsState()
     val isVerifying2FA by viewModel.isVerifying2FA.collectAsState()
 
     var resendCountdown by remember { mutableIntStateOf(60) }
-    LaunchedEffect(codeSentSuccess) {
+    LaunchedEffect(codeSentSuccess, codeTimeoutSeconds) {
         if (codeSentSuccess) {
-            resendCountdown = 60
+            resendCountdown = codeTimeoutSeconds.coerceIn(5, 300)
             while (resendCountdown > 0) {
                 delay(1000)
                 resendCountdown--
@@ -398,6 +402,34 @@ fun TelegramLoginScreen(viewModel: MainAppViewModel) {
                         height = 54.dp
                     )
 
+                    if (!authError.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        NothingCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            backgroundColor = Color(0x1FEF4444),
+                            borderColor = Color(0x40EF4444)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Info,
+                                    contentDescription = null,
+                                    tint = Color(0xFFEF4444),
+                                    modifier = Modifier.size(18.dp).padding(top = 1.dp)
+                                )
+                                Text(
+                                    text = authError!!,
+                                    color = TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 17.sp
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(18.dp))
 
                     // PRIVACY NOTE (FROSTED OBSIDIAN CARD)
@@ -452,7 +484,7 @@ fun TelegramLoginScreen(viewModel: MainAppViewModel) {
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // DYNAMIC HELPER BANNER (APP vs SMS)
+                    // DYNAMIC HELPER BANNER (APP vs SMS vs CALL vs ...)
                     val isSmsDelivery = codeDeliveryType.equals("SMS", ignoreCase = true)
                     NothingCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -472,17 +504,25 @@ fun TelegramLoginScreen(viewModel: MainAppViewModel) {
                             )
                             Column {
                                 Text(
-                                    text = if (isSmsDelivery) "Check SMS Messages" else "Check Your Telegram App!",
+                                    text = when (codeDeliveryType.uppercase()) {
+                                        "SMS" -> "Check SMS Messages"
+                                        "CALL" -> "Telegram Will Call You"
+                                        "FLASH_CALL", "MISSED_CALL" -> "Check the Calling Number"
+                                        "EMAIL" -> "Check Your Email"
+                                        else -> "Check Your Telegram App!"
+                                    },
                                     color = TextPrimary,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Spacer(modifier = Modifier.height(3.dp))
                                 Text(
-                                    text = if (isSmsDelivery) {
-                                        "Telegram dispatched a verification code via SMS to $phoneInput. Please check your SMS inbox."
-                                    } else {
-                                        "Telegram sends login codes to your active Telegram app (service chat from 'Telegram' with blue checkmark). If not received, you can request an SMS below."
+                                    text = when (codeDeliveryType.uppercase()) {
+                                        "SMS" -> "Telegram dispatched a verification code via SMS to $phoneInput. Please check your SMS inbox."
+                                        "CALL" -> "Telegram will call $phoneInput and read out the code."
+                                        "FLASH_CALL", "MISSED_CALL" -> "The code is the last digits of the number Telegram called from."
+                                        "EMAIL" -> "Telegram sent the code to your email address."
+                                        else -> "Telegram sends login codes to your active Telegram app (service chat from 'Telegram' with blue checkmark). If not received, you can request another code below."
                                     },
                                     color = TextSecondary,
                                     fontSize = 11.5.sp,
@@ -521,20 +561,20 @@ fun TelegramLoginScreen(viewModel: MainAppViewModel) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isSmsDelivery) "Didn't receive SMS?" else "Didn't get code in app?",
+                            text = "Didn't get the code?",
                             color = TextTertiary,
                             fontSize = 12.sp
                         )
 
                         if (resendCountdown > 0) {
                             Text(
-                                text = "Resend via SMS in ${resendCountdown}s",
+                                text = "${LoginLogic.resendLabel(codeNextType)} in ${resendCountdown}s",
                                 color = TextTertiary,
                                 fontSize = 12.sp
                             )
                         } else {
                             Text(
-                                text = "Resend via SMS →",
+                                text = "${LoginLogic.resendLabel(codeNextType)} →",
                                 color = AccentApple,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
@@ -542,7 +582,7 @@ fun TelegramLoginScreen(viewModel: MainAppViewModel) {
                                     .clip(RoundedCornerShape(6.dp))
                                     .clickable(enabled = !isSendingCode) {
                                         viewModel.resendAuthCode(phoneInput)
-                                        resendCountdown = 60
+                                        resendCountdown = codeTimeoutSeconds.coerceIn(5, 300)
                                     }
                                     .padding(vertical = 4.dp, horizontal = 4.dp)
                             )

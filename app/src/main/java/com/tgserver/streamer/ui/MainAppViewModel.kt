@@ -22,6 +22,7 @@ import com.tgserver.streamer.metadata.EnrichedMetadata
 import com.tgserver.streamer.metadata.MetadataEnricher
 import com.tgserver.streamer.server.LocalHttpServer
 import com.tgserver.streamer.service.StreamerForegroundService
+import com.tgserver.streamer.telegram.LoginLogic
 import com.tgserver.streamer.telegram.TelegramClientManager
 import com.tgserver.streamer.data.model.toMediaGroups
 import kotlinx.coroutines.Dispatchers
@@ -189,6 +190,14 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
     val codeSentSuccess: StateFlow<Boolean> = _codeSentSuccess.asStateFlow()
 
     val codeDeliveryType: StateFlow<String> = tgClient.codeDeliveryType
+    val codeNextType: StateFlow<String> = tgClient.codeNextType
+    val codeTimeoutSeconds: StateFlow<Int> = tgClient.codeTimeoutSeconds
+
+    // Persistent login error shown on the login screen itself, not only
+    // as a toast — a toast can render blank/icon-only and leaves the
+    // user with nothing to screenshot or report.
+    private val _authError = MutableStateFlow<String?>(null)
+    val authError: StateFlow<String?> = _authError.asStateFlow()
 
     private val _is2FARequired = MutableStateFlow(false)
     val is2FARequired: StateFlow<Boolean> = _is2FARequired.asStateFlow()
@@ -1165,18 +1174,17 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
     fun sendAuthCode(phoneNumber: String) {
         viewModelScope.launch {
             _isSendingCode.value = true
+            _authError.value = null
             val res = tgClient.sendLoginCode(phoneNumber)
             _isSendingCode.value = false
             if (res.isSuccess) {
                 _codeSentSuccess.value = true
-                val msg = res.getOrNull() ?: "Code sent successfully"
+                val msg = res.getOrNull()?.takeIf { it.isNotBlank() } ?: "Code sent successfully"
                 Toast.makeText(getApplication(), "✓ $msg", Toast.LENGTH_LONG).show()
             } else {
-                Toast.makeText(
-                    getApplication(),
-                    res.exceptionOrNull()?.message ?: "Failed to send code",
-                    Toast.LENGTH_LONG
-                ).show()
+                val err = LoginLogic.errorMessage(res.exceptionOrNull(), "Failed to send code")
+                _authError.value = err
+                Toast.makeText(getApplication(), err, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -1184,19 +1192,22 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
     fun resendAuthCode(phoneNumber: String) {
         viewModelScope.launch {
             _isSendingCode.value = true
+            _authError.value = null
             // Use proper resend_code MTProto call (keeps same phone_code_hash, switches delivery channel)
             val res = tgClient.resendLoginCode()
             _isSendingCode.value = false
             if (res.isSuccess) {
                 _codeSentSuccess.value = true
-                Toast.makeText(getApplication(), "✓ ${res.getOrNull()}", Toast.LENGTH_LONG).show()
+                val msg = res.getOrNull()?.takeIf { it.isNotBlank() } ?: "Code re-sent"
+                Toast.makeText(getApplication(), "✓ $msg", Toast.LENGTH_LONG).show()
             } else {
                 // Fallback: if resend fails (e.g. session lost), do fresh send
-                val err = res.exceptionOrNull()?.message ?: ""
+                val err = LoginLogic.errorMessage(res.exceptionOrNull(), "Failed to resend code")
                 if (err.contains("Session expired", ignoreCase = true)) {
                     sendAuthCode(phoneNumber)
                 } else {
-                    Toast.makeText(getApplication(), err.ifBlank { "Failed to resend code" }, Toast.LENGTH_LONG).show()
+                    _authError.value = err
+                    Toast.makeText(getApplication(), err, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1213,11 +1224,12 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 Toast.makeText(getApplication(), "✓ Logged in successfully!", Toast.LENGTH_SHORT).show()
                 autoRestoreCloudBackupSilently()
             } else {
-                val err = res.exceptionOrNull()?.message ?: "Invalid code"
+                val err = LoginLogic.errorMessage(res.exceptionOrNull(), "Invalid code")
                 if (err == "2FA_REQUIRED") {
                     _is2FARequired.value = true
                     Toast.makeText(getApplication(), "2-Step verification password required", Toast.LENGTH_LONG).show()
                 } else {
+                    _authError.value = err
                     Toast.makeText(getApplication(), err, Toast.LENGTH_LONG).show()
                 }
             }
@@ -1235,7 +1247,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 Toast.makeText(getApplication(), "✓ 2FA Verified! Logged in successfully!", Toast.LENGTH_SHORT).show()
                 autoRestoreCloudBackupSilently()
             } else {
-                val err = res.exceptionOrNull()?.message ?: "Incorrect 2FA password"
+                val err = LoginLogic.errorMessage(res.exceptionOrNull(), "Incorrect 2FA password")
                 Toast.makeText(getApplication(), err, Toast.LENGTH_LONG).show()
             }
         }
