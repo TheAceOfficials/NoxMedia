@@ -108,6 +108,50 @@ object DesktopStore {
     val plainGson: Gson = Gson()
 
     private val storeFile: File get() = File(AppPaths.dataDir, "desktop-account.json")
+    private val checkpointFile: File get() = File(AppPaths.dataDir, "scan-checkpoints.json")
+
+    /**
+     * Unfinished channel scan checkpoint: where the newest-to-oldest
+     * walk stopped. Kept in its own file, never synced - it is local
+     * progress, not library data.
+     */
+    data class ScanCheckpoint(
+        var nextOffsetId: Int = 0,
+        var batches: Int = 0,
+    )
+
+    @Synchronized
+    fun loadScanCheckpoint(channelId: Long): ScanCheckpoint? {
+        if (!checkpointFile.isFile) return null
+        return runCatching {
+            val type = object :
+                com.google.gson.reflect.TypeToken<Map<String, ScanCheckpoint>>() {}.type
+            val map: Map<String, ScanCheckpoint> =
+                gson.fromJson(checkpointFile.readText(), type) ?: emptyMap()
+            map[channelId.toString()]?.takeIf { it.nextOffsetId > 0 }
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun saveScanCheckpoint(channelId: Long, checkpoint: ScanCheckpoint?) {
+        runCatching {
+            AppPaths.ensureDirectories()
+            val type = object :
+                com.google.gson.reflect.TypeToken<MutableMap<String, ScanCheckpoint>>() {}.type
+            val map: MutableMap<String, ScanCheckpoint> =
+                if (checkpointFile.isFile) {
+                    gson.fromJson(checkpointFile.readText(), type) ?: mutableMapOf()
+                } else mutableMapOf()
+            if (checkpoint == null) map.remove(channelId.toString())
+            else map[channelId.toString()] = checkpoint
+            val tmp = File(checkpointFile.parentFile, checkpointFile.name + ".tmp")
+            tmp.writeText(gson.toJson(map))
+            if (!tmp.renameTo(checkpointFile)) {
+                tmp.copyTo(checkpointFile, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
     private val sessionFile: File get() = File(AppPaths.sessionDir, "session.txt")
 
     @Volatile

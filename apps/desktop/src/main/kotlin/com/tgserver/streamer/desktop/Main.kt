@@ -498,8 +498,19 @@ private fun DesktopApp() {
                             onScanChannel = { channel ->
                                 runInBackground("Scanning ${channel.title}") {
                                     ensureSidecar().ifBlank {
-                                        var offsetId = 0
-                                        var batches = 0
+                                        // Resume an interrupted scan where
+                                        // it stopped instead of restarting
+                                        // from the newest message.
+                                        val checkpoint =
+                                            DesktopStore.loadScanCheckpoint(channel.id)
+                                        var offsetId = checkpoint?.nextOffsetId ?: 0
+                                        var batches = checkpoint?.batches ?: 0
+                                        if (checkpoint != null) {
+                                            status = "Resuming scan of " +
+                                                "${channel.title} from batch " +
+                                                "${batches + 1}..."
+                                            statusIsError = false
+                                        }
                                         while (true) {
                                             val params = sidecar.authParams().apply {
                                                 addProperty("channelId", channel.id)
@@ -528,6 +539,18 @@ private fun DesktopApp() {
                                             }
                                             DesktopStore.mergeScanBatch(channel, result)
                                             batches++
+                                            // Persist progress after every
+                                            // batch; cleared on completion.
+                                            val nextOffset = result.int("last_msg_id")
+                                            if (result.bool("has_more") && nextOffset > 0) {
+                                                DesktopStore.saveScanCheckpoint(
+                                                    channel.id,
+                                                    DesktopStore.ScanCheckpoint(
+                                                        nextOffsetId = nextOffset,
+                                                        batches = batches,
+                                                    ),
+                                                )
+                                            }
                                             status = "Scanning ${channel.title}: " +
                                                 "batch $batches, " +
                                                 "${DesktopStore.account.items.size} " +
@@ -541,6 +564,7 @@ private fun DesktopApp() {
                                             ) break
                                             offsetId = lastMsgId
                                         }
+                                        DesktopStore.saveScanCheckpoint(channel.id, null)
                                         maybeAutoSync()
                                         "Scan complete: ${channel.title}, " +
                                             "${DesktopStore.account.items.count {
