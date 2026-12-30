@@ -30,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
@@ -121,6 +122,28 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             Log.e("MainAppViewModel", "Failed to load cached media groups: ${e.message}")
             try { groupCacheFile.delete() } catch (_: Exception) {}
             emptyList()
+        }
+    }
+
+    // Scan batches emit a new media list every few seconds; rewriting the
+    // whole group cache JSON each time is wasted IO. Saves are throttled and
+    // a trailing save is always scheduled so the final state still lands.
+    private var lastGroupCacheSaveAt = 0L
+    private var groupCacheSaveJob: Job? = null
+
+    private fun saveCachedMediaGroupsThrottled(groups: List<MediaGroup>) {
+        val now = System.currentTimeMillis()
+        val sinceLast = now - lastGroupCacheSaveAt
+        if (sinceLast >= 10_000L) {
+            lastGroupCacheSaveAt = now
+            saveCachedMediaGroups(groups)
+            return
+        }
+        groupCacheSaveJob?.cancel()
+        groupCacheSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(10_000L - sinceLast)
+            lastGroupCacheSaveAt = System.currentTimeMillis()
+            saveCachedMediaGroups(groups)
         }
     }
 
@@ -348,7 +371,10 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
 
         // Progressive media processing: fast initial preview + full background grouping with caching
         viewModelScope.launch(Dispatchers.Default) {
-            media.collect { list ->
+            // conflate: while a grouping pass is running, intermediate scan
+            // emissions collapse into the newest list instead of queueing a
+            // full regroup + cache save for every batch.
+            media.conflate().collect { list ->
                 if (list.isEmpty()) return@collect
 
                 // Fast preview fallback: if _mediaGroups has 0 items (first install),
@@ -367,9 +393,9 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 _mediaGroups.value = fullGroups
                 _recentlyAddedGroups.value = computeRecentlyAdded(fullGroups)
 
-                // Persist cache to disk asynchronously on IO dispatcher
+                // Persist cache to disk asynchronously, throttled during scans
                 withContext(Dispatchers.IO) {
-                    saveCachedMediaGroups(fullGroups)
+                    saveCachedMediaGroupsThrottled(fullGroups)
                 }
             }
         }
@@ -1386,10 +1412,39 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         _config.value = cfg
         StreamerForegroundService.activeConfig = cfg
         tgClient.updateStreamCacheConfig(cfg.diskCacheMb, cfg.bufferPipelineMb, cfg.streamSessionCount)
-        if (cfg.skipExactDuplicates) {
-            tgClient.cleanupExactDuplicates()
-        } else {
-            tgClient.cleanupSplitDuplicates()
+        // Duplicate cleanup walks the whole library; running it inline made
+        // every settings save hitch on the UI thread. It now runs in the
+        // background, coalesced so rapid saves queue at most one extra pass.
+        scheduleDuplicateCleanup(cfg.skipExactDuplicates)
+    }
+
+    private val cleanupLock = Any()
+    private var cleanupRunning = false
+    private var cleanupPendingExact: Boolean? = null
+
+    private fun scheduleDuplicateCleanup(exact: Boolean) {
+        synchronized(cleanupLock) {
+            if (cleanupRunning) {
+                cleanupPendingExact = exact
+                return
+            }
+            cleanupRunning = true
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            var mode: Boolean? = exact
+            while (mode != null) {
+                try {
+                    if (mode) tgClient.cleanupExactDuplicates()
+                    else tgClient.cleanupSplitDuplicates()
+                } catch (e: Exception) {
+                    Log.w("MainAppViewModel", "Duplicate cleanup failed: ${e.message}")
+                }
+                synchronized(cleanupLock) {
+                    mode = cleanupPendingExact
+                    cleanupPendingExact = null
+                    if (mode == null) cleanupRunning = false
+                }
+            }
         }
     }
 
