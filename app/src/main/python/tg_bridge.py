@@ -119,6 +119,61 @@ def _normalize_phone(raw: str) -> str:
         return ""
     return cleaned
 
+# Telegram production DCs (Pyrogram's DataCenter.PROD). A fresh Pyrogram
+# session always starts on DC2 (149.154.167.51): load_session() hardcodes
+# dc_id(2). On 30 Dec 2026 a user could not log in at all because his
+# ISP/network could not reach DC2, while DC5 (91.108.56.130, the home DC
+# for +91 numbers) worked fine in another app. Pyrogram has no DC
+# fallback: Connection.connect() retries the same DC 3 times and then
+# raises a bare ConnectionError with an empty message, which reached the
+# UI as a blank toast. The auth flow below therefore tries DCs in order
+# until one connects. This is login-only; the streaming per-DC session
+# pool is untouched.
+_AUTH_DC_IPS = {
+    1: "149.154.175.53",
+    2: "149.154.167.51",
+    3: "149.154.175.100",
+    4: "149.154.167.91",
+    5: "91.108.56.130",
+}
+# Country prefixes whose accounts normally live on DC5 (Singapore).
+_DC5_PREFIXES = ("+91", "+92", "+880", "+94", "+977", "+65", "+60", "+62", "+63", "+66", "+84", "+61", "+64", "+81", "+82", "+86", "+852", "+886")
+_last_good_auth_dc = 0
+
+def _auth_dc_order(phone: str, preferred_dc: int = 0):
+    order = []
+    candidates = [preferred_dc, _last_good_auth_dc]
+    if phone.startswith(_DC5_PREFIXES):
+        candidates.append(5)
+    candidates += [2, 5, 4, 1, 3]
+    for dc in candidates:
+        if dc in _AUTH_DC_IPS and dc not in order:
+            order.append(dc)
+    return order
+
+async def _connect_auth_client_on_dc(dc_id: int):
+    # Force a fresh in-memory session onto a specific DC. Pyrogram would
+    # otherwise pick DC2 in load_session(); pre-seeding storage with an
+    # auth key created on the target DC makes connect() use that DC.
+    # user_id/is_bot are seeded non-None so load_session() does not treat
+    # the session as empty and reset it back to DC2.
+    client = Client(
+        ":memory:",
+        api_id=_auth_state["api_id"],
+        api_hash=_auth_state["api_hash"],
+        in_memory=True
+    )
+    await client.storage.open()
+    await client.storage.api_id(_auth_state["api_id"])
+    await client.storage.dc_id(dc_id)
+    await client.storage.date(0)
+    await client.storage.test_mode(False)
+    await client.storage.auth_key(await Auth(client, dc_id, False).create())
+    await client.storage.user_id(0)
+    await client.storage.is_bot(False)
+    await client.connect()
+    return client
+
 def _format_auth_error(e: Exception) -> str:
     # This must NEVER return an empty string. A blank error reached the
     # UI as an icon-only toast for a user whose login failed before the
@@ -490,8 +545,8 @@ def run_async(coro, timeout=30):
 
 # --- Authentication Bridge ---
 
-def send_code(api_id: int, api_hash: str, phone_number: str) -> str:
-    global _auth_client, _auth_state
+def send_code(api_id: int, api_hash: str, phone_number: str, preferred_dc: int = 0) -> str:
+    global _auth_client, _auth_state, _last_good_auth_dc
 
     clean_phone = _normalize_phone(phone_number)
     if not clean_phone:
@@ -504,65 +559,77 @@ def send_code(api_id: int, api_hash: str, phone_number: str) -> str:
     _auth_state["api_id"] = int(api_id)
     _auth_state["api_hash"] = clean_hash
     _auth_state["phone"] = clean_phone
-    _auth_log(f"send_code started (phone_len={len(clean_phone)}, api_id_digits={len(str(int(api_id)))})")
+    dc_order = _auth_dc_order(clean_phone, int(preferred_dc or 0))
+    _auth_log(f"send_code started (phone_len={len(clean_phone)}, api_id_digits={len(str(int(api_id)))}, dc_order={dc_order})")
 
     async def _async_send():
-        global _auth_client
-        # Stage tracking: a failure while CONNECTING (before the code
-        # request reaches Telegram) is safe to retry once with a fresh
-        # client. A failure after send_code was invoked is not retried,
-        # because the first code may already be on its way.
-        last_error = None
-        for attempt in (1, 2):
-            stage = "disconnect_old"
+        global _auth_client, _last_good_auth_dc
+        if _auth_client is not None:
             try:
-                if _auth_client is not None:
-                    try:
-                        if _auth_client.is_connected:
-                            await _auth_client.disconnect()
-                    except Exception:
-                        pass
-                stage = "create_client"
-                # Use Pyrogram defaults for app_version/device_model/system_version
-                # Custom values cause Telegram to silently block OTP delivery
-                _auth_client = Client(
-                    ":memory:",
-                    api_id=_auth_state["api_id"],
-                    api_hash=_auth_state["api_hash"],
-                    in_memory=True
-                )
-                stage = "connect"
-                _auth_log(f"connecting to Telegram (attempt {attempt})")
-                await _auth_client.connect()
-                dc_id = getattr(getattr(_auth_client, "session", None), "dc_id", "?")
-                _auth_log(f"connected (dc={dc_id}), requesting code")
+                if _auth_client.is_connected:
+                    await _auth_client.disconnect()
+            except Exception:
+                pass
+            _auth_client = None
+
+        # Try DCs in order. Connection-class failures (unreachable DC,
+        # timeout) fall through to the next DC; Telegram-level answers
+        # (FloodWait, invalid number, bad API credentials) are final and
+        # surface immediately. A connection failure during send_code can
+        # in theory mean a code was already dispatched; the next DC then
+        # issues a fresh code and the user simply uses the latest one.
+        last_error = None
+        tried = []
+        for dc_id in dc_order:
+            tried.append(dc_id)
+            stage = "connect"
+            try:
+                _auth_log(f"trying DC{dc_id} ({_AUTH_DC_IPS[dc_id]})")
+                _auth_client = await asyncio.wait_for(_connect_auth_client_on_dc(dc_id), timeout=12)
+                _auth_log(f"connected on DC{dc_id}, requesting code")
                 stage = "send_code"
-                sent_code = await _auth_client.send_code(clean_phone)
+                sent_code = await asyncio.wait_for(_auth_client.send_code(clean_phone), timeout=25)
                 _auth_state["phone_code_hash"] = sent_code.phone_code_hash
                 sent_type = getattr(sent_code.type, "name", str(sent_code.type))
                 next_type = getattr(sent_code.next_type, "name", str(sent_code.next_type)) if getattr(sent_code, "next_type", None) else ""
                 timeout = getattr(sent_code, "timeout", 60)
-                _auth_log(f"code requested ok (type={sent_type}, next_type={next_type or 'none'}, timeout={timeout})")
+                try:
+                    final_dc = await _auth_client.storage.dc_id()
+                except Exception:
+                    final_dc = dc_id
+                _last_good_auth_dc = int(final_dc or dc_id)
+                _auth_log(f"code requested ok (dc={_last_good_auth_dc}, type={sent_type}, next_type={next_type or 'none'}, timeout={timeout})")
                 return {
                     "status": "success",
                     "phone_code_hash": sent_code.phone_code_hash,
                     "timeout": timeout,
                     "type": sent_type,
-                    "next_type": next_type
+                    "next_type": next_type,
+                    "dc_id": _last_good_auth_dc
                 }
             except Exception as e:
                 last_error = e
-                _auth_log(f"send_code failed at stage={stage} attempt={attempt}: {type(e).__name__}: {str(e).strip() or '(empty message)'}", "E")
+                _auth_log(f"DC{dc_id} failed at stage={stage}: {type(e).__name__}: {str(e).strip() or '(empty message)'}", "E")
                 _auth_log("traceback:\n" + traceback.format_exc(), "E")
-                retryable = stage in ("create_client", "connect") and isinstance(e, (TimeoutError, OSError))
-                if attempt == 1 and retryable:
-                    _auth_log("retrying once with a fresh client (failure was before the code request)", "W")
-                    continue
-                raise
-        raise last_error  # pragma: no cover - loop always returns or raises
+                try:
+                    if _auth_client is not None and _auth_client.is_connected:
+                        await _auth_client.disconnect()
+                except Exception:
+                    pass
+                _auth_client = None
+                if not isinstance(e, (TimeoutError, OSError)):
+                    raise
+                _auth_log(f"DC{dc_id} unreachable, falling back to next DC", "W")
+        _auth_log(f"all DCs unreachable (tried={tried})", "E")
+        raise ConnectionError(
+            "Could not reach any Telegram data center (tried DC "
+            + ", DC ".join(str(d) for d in tried)
+            + "). Your network/ISP may be blocking Telegram's servers. "
+            "Try another network or a VPN, then request the code once more."
+        ) from last_error
 
     try:
-        res = run_async(_async_send(), timeout=45)
+        res = run_async(_async_send(), timeout=90)
         return json.dumps(res)
     except Exception as e:
         _auth_log(f"send_code error surfaced to UI: {type(e).__name__}", "E")
