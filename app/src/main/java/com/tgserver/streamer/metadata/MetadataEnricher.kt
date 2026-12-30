@@ -55,9 +55,10 @@ class MetadataEnricher {
             isAnimeChannel: Boolean = false,
             tmdbKey: String = "",
             tvdbKey: String = "",
-            animePreference: String = "seasonal"
+            animePreference: String = "seasonal",
+            animeProviderMode: String = AnimeMatchLogic.MODE_HYBRID
         ): MediaItem {
-            defaultInstance.enrich(item, isAnimeChannel, tmdbKey, tvdbKey, animePreference)
+            defaultInstance.enrich(item, isAnimeChannel, tmdbKey, tvdbKey, animePreference, animeProviderMode)
             return item
         }
 
@@ -528,7 +529,8 @@ class MetadataEnricher {
         isAnimeChannel: Boolean = false,
         tmdbKey: String = "",
         tvdbKey: String = "",
-        animePreference: String = "seasonal"
+        animePreference: String = "seasonal",
+        animeProviderMode: String = AnimeMatchLogic.MODE_HYBRID
     ) {
         val queryTitle = sanitizeTitle(item.title)
         if (queryTitle.isBlank()) return
@@ -540,7 +542,7 @@ class MetadataEnricher {
 
         val cleanYear = Regex("(?:^|[^0-9])((?:19|20)\\d{2})(?:[^0-9]|$)").find(item.year ?: "")?.groupValues?.get(1)
 
-        val cacheKey = "$queryTitle:${item.type}:${item.season}:${item.episode}:${cleanYear ?: ""}:${isAnimeChannel}:$animePreference"
+        val cacheKey = "$queryTitle:${item.type}:${item.season}:${item.episode}:${cleanYear ?: ""}:${isAnimeChannel}:$animePreference:$animeProviderMode"
         cache[cacheKey]?.let { cached ->
             applyMetadata(item, cached)
             return
@@ -594,59 +596,40 @@ class MetadataEnricher {
 
         var result: EnrichedMetadata? = null
 
-        // Priority 1: TMDB (Primary - Faster, cleaner English metadata, high-res posters)
-        if (tmdbKey.isNotBlank()) {
-            val tmdbRes = tryTmdb(queryTitle, item.type, item.season, item.episode, tmdbKey, cleanYear)
-            if (tmdbRes != null) {
-                result = tmdbRes
+        // Provider priority comes from AnimeMatchLogic so the
+        // anime-only guard lives in exactly one place: AniList/Kitsu
+        // only ever run for anime channels, never for live-action
+        // series or movies. Later providers only fill fields the
+        // earlier ones left missing.
+        val order = AnimeMatchLogic.providerOrder(
+            isAnimeChannel, animePreference, animeProviderMode
+        )
+        for (provider in order) {
+            if (AnimeMatchLogic.isAnimeProvider(provider) &&
+                !AnimeMatchLogic.animeProvidersAllowed(isAnimeChannel)
+            ) {
+                continue
             }
-        }
-
-        // Priority 2: TheTVDB (Fallback 1 / Supplement)
-        if (tvdbKey.isNotBlank()) {
-            val tvdbRes = tryTvdb(queryTitle, item.type, tvdbKey, item.season, item.episode, cleanYear)
-            if (tvdbRes != null) {
-                result = if (result != null) {
-                    result.copy(
-                        tvdbId = tvdbRes.tvdbId ?: result.tvdbId,
-                        posterUrl = result.posterUrl ?: tvdbRes.posterUrl,
-                        overview = if (result.overview.isNullOrBlank() && !isCjkText(tvdbRes.overview)) tvdbRes.overview else result.overview,
-                        episodeTitle = result.episodeTitle ?: tvdbRes.episodeTitle,
-                        episodeThumbnailUrl = result.episodeThumbnailUrl ?: tvdbRes.episodeThumbnailUrl
-                    )
-                } else tvdbRes
+            val providerResult = when (provider) {
+                AnimeMatchLogic.PROVIDER_TMDB ->
+                    if (tmdbKey.isNotBlank()) {
+                        tryTmdb(queryTitle, item.type, item.season, item.episode, tmdbKey, cleanYear)
+                    } else null
+                AnimeMatchLogic.PROVIDER_TVDB ->
+                    if (tvdbKey.isNotBlank()) {
+                        tryTvdb(queryTitle, item.type, tvdbKey, item.season, item.episode, cleanYear)
+                    } else null
+                AnimeMatchLogic.PROVIDER_KITSU ->
+                    tryKitsu(queryTitle, item.episode, cleanYear, item.type)
+                AnimeMatchLogic.PROVIDER_CINEMETA ->
+                    if (result == null || result.imdbId.isNullOrBlank()) {
+                        tryCinemeta(queryTitle, item.type)
+                    } else null
+                else -> null
             }
-        }
-
-        // Priority 3: Kitsu (Anime Specialist Fallback)
-        if (isAnimeChannel || result == null) {
-            if (result == null) {
-                val kitsuRes = tryKitsu(queryTitle, item.episode)
-                if (kitsuRes != null) result = kitsuRes
-            } else if (result.episodeThumbnailUrl.isNullOrBlank() && isAnimeChannel) {
-                val kitsuRes = tryKitsu(queryTitle, item.episode)
-                if (kitsuRes != null) {
-                    result = result.copy(
-                        kitsuId = kitsuRes.kitsuId ?: result.kitsuId,
-                        episodeThumbnailUrl = kitsuRes.episodeThumbnailUrl ?: result.episodeThumbnailUrl
-                    )
-                }
-            }
-        }
-
-        // Priority 4: Cinemeta Fallback & IMDb ID Resolver (Free, no key needed)
-        if (result == null || result.imdbId.isNullOrBlank()) {
-            val cinemetaRes = tryCinemeta(queryTitle, item.type)
-            if (cinemetaRes != null) {
-                result = if (result != null) {
-                    result.copy(
-                        imdbId = cinemetaRes.imdbId ?: result.imdbId,
-                        posterUrl = result.posterUrl ?: cinemetaRes.posterUrl,
-                        backdropUrl = result.backdropUrl ?: cinemetaRes.backdropUrl,
-                        overview = if (result.overview.isNullOrBlank() && !isCjkText(cinemetaRes.overview)) cinemetaRes.overview else result.overview,
-                        year = result.year ?: cinemetaRes.year
-                    )
-                } else cinemetaRes
+            if (providerResult != null) {
+                result = if (result == null) providerResult
+                    else mergeSupplement(result, providerResult)
             }
         }
 
@@ -666,7 +649,65 @@ class MetadataEnricher {
         }
     }
 
+    /**
+     * Fill only the fields [base] is missing from [supplement]. The
+     * first provider that matched owns title/poster/overview; later
+     * providers contribute IDs and episode data they know better.
+     */
+    private fun mergeSupplement(
+        base: EnrichedMetadata,
+        supplement: EnrichedMetadata
+    ): EnrichedMetadata {
+        return base.copy(
+            title = base.title ?: supplement.title,
+            type = base.type ?: supplement.type,
+            year = base.year ?: supplement.year,
+            overview = if (base.overview.isNullOrBlank() &&
+                !isCjkText(supplement.overview)
+            ) supplement.overview else base.overview,
+            posterUrl = base.posterUrl ?: supplement.posterUrl,
+            backdropUrl = base.backdropUrl ?: supplement.backdropUrl,
+            episodeTitle = base.episodeTitle ?: supplement.episodeTitle,
+            episodeThumbnailUrl = base.episodeThumbnailUrl
+                ?: supplement.episodeThumbnailUrl,
+            imdbId = base.imdbId ?: supplement.imdbId,
+            tmdbId = base.tmdbId ?: supplement.tmdbId,
+            tvdbId = base.tvdbId ?: supplement.tvdbId,
+            kitsuId = base.kitsuId ?: supplement.kitsuId,
+            runtimeMinutes = base.runtimeMinutes ?: supplement.runtimeMinutes,
+            rating = base.rating ?: supplement.rating
+        )
+    }
+
     private fun applyMetadata(item: MediaItem, meta: EnrichedMetadata) {
+        if (item.isManuallyMatched) {
+            // Manual matches are never auto-overwritten: enrichment may
+            // only fill fields the user left empty.
+            if (item.posterUrl.isNullOrBlank() && !meta.posterUrl.isNullOrBlank()) {
+                item.posterUrl = meta.posterUrl
+            }
+            if (item.backdropUrl.isNullOrBlank() && !meta.backdropUrl.isNullOrBlank()) {
+                item.backdropUrl = meta.backdropUrl
+            }
+            if (item.overview.isNullOrBlank() && !meta.overview.isNullOrBlank()) {
+                item.overview = meta.overview
+            }
+            if (item.episodeTitle.isNullOrBlank() && !meta.episodeTitle.isNullOrBlank()) {
+                item.episodeTitle = cleanCandidateTitle(meta.episodeTitle)
+            }
+            if (item.episodeThumbnailUrl.isNullOrBlank() &&
+                !meta.episodeThumbnailUrl.isNullOrBlank()
+            ) {
+                item.episodeThumbnailUrl = meta.episodeThumbnailUrl
+            }
+            if (item.imdbId.isNullOrBlank() && !meta.imdbId.isNullOrBlank()) {
+                item.imdbId = meta.imdbId
+            }
+            if ((item.tmdbId ?: 0) <= 0 && (meta.tmdbId ?: 0) > 0) item.tmdbId = meta.tmdbId
+            if ((item.tvdbId ?: 0) <= 0 && (meta.tvdbId ?: 0) > 0) item.tvdbId = meta.tvdbId
+            if ((item.kitsuId ?: 0) <= 0 && (meta.kitsuId ?: 0) > 0) item.kitsuId = meta.kitsuId
+            return
+        }
         val cleanTitle = cleanCandidateTitle(meta.title)
         if (cleanTitle.isNotBlank()) item.title = cleanTitle
         if (item.season != null || item.episode != null) {
@@ -824,10 +865,19 @@ class MetadataEnricher {
     }
 
     // --- Kitsu API (Free, Anime Specialist) ---
-    private fun tryKitsu(title: String, episode: Int? = null): EnrichedMetadata? {
+    // Anime-only: callers must gate this behind
+    // AnimeMatchLogic.animeProvidersAllowed. Never call for
+    // live-action content.
+    private fun tryKitsu(
+        title: String,
+        episode: Int? = null,
+        year: String? = null,
+        itemType: String = "series",
+        allowStrippedRetry: Boolean = true
+    ): EnrichedMetadata? {
         try {
             val enc = URLEncoder.encode(title, "UTF-8")
-            val url = "https://kitsu.io/api/edge/anime?filter[text]=$enc&page[limit]=5"
+            val url = "https://kitsu.io/api/edge/anime?filter[text]=$enc&page[limit]=10"
             val req = Request.Builder().url(url).header("User-Agent", "NoxMedia/1.0").build()
 
             httpClient.newCall(req).execute().use { resp ->
@@ -837,40 +887,73 @@ class MetadataEnricher {
                 val data = root.getAsJsonArray("data") ?: return null
                 if (data.size() == 0) return null
 
+                val queryYear = year?.toIntOrNull()
                 var bestCandidate: EnrichedMetadata? = null
                 var bestScore = 0.0
 
-                for (i in 0 until minOf(data.size(), 5)) {
+                for (i in 0 until minOf(data.size(), 10)) {
                     val itemObj = data[i].asJsonObject
                     val kitsuId = itemObj.get("id")?.asString?.toIntOrNull()
                     val attr = itemObj.getAsJsonObject("attributes") ?: continue
 
                     val canonicalTitle = attr.get("canonicalTitle")?.asString ?: ""
-                    var matchScore = calculateSimilarity(title, canonicalTitle)
-
-                    // Also check alternative titles in Kitsu
+                    val candidateTitles = mutableListOf(canonicalTitle)
                     val titlesObj = attr.getAsJsonObject("titles")
                     if (titlesObj != null) {
                         for (key in listOf("en", "en_jp", "en_us", "ja_jp")) {
-                            val altTitle = titlesObj.get(key)?.asString
-                            if (!altTitle.isNullOrBlank()) {
-                                val altScore = calculateSimilarity(title, altTitle)
-                                if (altScore > matchScore) matchScore = altScore
-                            }
+                            titlesObj.get(key)?.takeIf { !it.isJsonNull }?.asString
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { candidateTitles.add(it) }
                         }
+                    }
+                    attr.getAsJsonArray("abbreviatedTitles")?.forEach { elem ->
+                        if (!elem.isJsonNull) {
+                            elem.asString?.takeIf { it.isNotBlank() }
+                                ?.let { candidateTitles.add(it) }
+                        }
+                    }
+
+                    val startDate = attr.get("startDate")?.takeIf { !it.isJsonNull }?.asString
+                    val candidateYear = startDate?.split("-")?.firstOrNull()
+                    val subtype = attr.get("subtype")?.takeIf { !it.isJsonNull }?.asString
+                    val episodeCount = attr.get("episodeCount")
+                        ?.takeIf { !it.isJsonNull }?.asInt
+
+                    var matchScore = 0.0
+                    for (candidateTitle in candidateTitles) {
+                        val base = maxOf(
+                            calculateSimilarity(title, candidateTitle),
+                            calculateSimilarity(
+                                AnimeMatchLogic.stripSeasonSuffix(title),
+                                AnimeMatchLogic.stripSeasonSuffix(candidateTitle)
+                            )
+                        )
+                        val adjusted = base + AnimeMatchLogic.candidateAdjustment(
+                            queryTitle = title,
+                            candidateTitle = candidateTitle,
+                            queryYear = queryYear,
+                            candidateYear = candidateYear?.toIntOrNull(),
+                            itemType = itemType,
+                            candidateFormat = subtype,
+                            episode = episode,
+                            candidateEpisodeCount = episodeCount
+                        )
+                        if (adjusted > matchScore) matchScore = adjusted
                     }
 
                     if (matchScore > bestScore) {
                         bestScore = matchScore
-                        val synopsis = attr.get("synopsis")?.asString
-                        val startDate = attr.get("startDate")?.asString
-                        val year = startDate?.split("-")?.firstOrNull()
+                        val synopsis = attr.get("synopsis")?.takeIf { !it.isJsonNull }?.asString
 
                         val posterObj = attr.getAsJsonObject("posterImage")
                         val posterUrl = posterObj?.get("large")?.asString ?: posterObj?.get("original")?.asString ?: posterObj?.get("medium")?.asString
 
                         val coverObj = attr.getAsJsonObject("coverImage")
                         val backdropUrl = coverObj?.get("original")?.asString ?: coverObj?.get("large")?.asString
+
+                        val rating = attr.get("averageRating")
+                            ?.takeIf { !it.isJsonNull }?.asString?.toDoubleOrNull()
+                            ?.div(10.0)
 
                         var epTitle: String? = null
                         var epThumb: String? = null
@@ -884,20 +967,32 @@ class MetadataEnricher {
 
                         bestCandidate = EnrichedMetadata(
                             title = canonicalTitle,
-                            year = year,
+                            type = if (subtype.equals("movie", true)) "movie" else "series",
+                            year = candidateYear,
                             overview = synopsis,
                             posterUrl = posterUrl,
                             backdropUrl = backdropUrl,
                             episodeTitle = epTitle,
                             episodeThumbnailUrl = epThumb,
                             kitsuId = kitsuId,
-                            runtimeMinutes = epRuntime
+                            runtimeMinutes = epRuntime,
+                            rating = rating
                         )
                     }
                 }
 
                 if (bestScore >= 0.60) {
                     return bestCandidate
+                }
+                // Season/part suffixes often poison the search itself;
+                // retry once with the stripped base title.
+                if (allowStrippedRetry) {
+                    val stripped = AnimeMatchLogic.stripSeasonSuffix(title)
+                    if (stripped.isNotBlank() &&
+                        !stripped.equals(title, ignoreCase = true)
+                    ) {
+                        return tryKitsu(stripped, episode, year, itemType, false)
+                    }
                 }
                 return null
             }
