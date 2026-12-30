@@ -910,7 +910,7 @@ private fun ChannelItemCard(
                         fontWeight = FontWeight.Normal,
                         // Tabular numbers: counts ticking up during a scan
                         // keep the same width instead of shifting the row.
-                        fontFeatureSettings = "tnum"
+                        style = TextStyle(fontFeatureSettings = "tnum")
                     )
                 }
 

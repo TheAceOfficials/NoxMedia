@@ -30,7 +30,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
@@ -371,10 +370,10 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
 
         // Progressive media processing: fast initial preview + full background grouping with caching
         viewModelScope.launch(Dispatchers.Default) {
-            // conflate: while a grouping pass is running, intermediate scan
-            // emissions collapse into the newest list instead of queueing a
-            // full regroup + cache save for every batch.
-            media.conflate().collect { list ->
+            // StateFlow is conflated by design: while a grouping pass is
+            // running, intermediate scan emissions collapse into the newest
+            // list instead of queueing a regroup for every batch.
+            media.collect { list ->
                 if (list.isEmpty()) return@collect
 
                 // Fast preview fallback: if _mediaGroups has 0 items (first install),
