@@ -92,6 +92,61 @@ class TelegramClientManager(private val context: Context) {
     private val _scanProgress = MutableStateFlow<Map<Long, ScanProgressState>>(emptyMap())
     val scanProgress: StateFlow<Map<Long, ScanProgressState>> = _scanProgress.asStateFlow()
 
+    // --- Scan checkpoint (resume) ---
+    // A scan walks newest -> oldest. If the app dies mid-scan, the
+    // newest message id is already saved as lastScannedMsgId, so a
+    // plain incremental scan would never revisit the older half.
+    // The checkpoint remembers exactly where the walk stopped so
+    // the next scan continues from there instead of missing it.
+    data class ScanCheckpoint(
+        val nextOffsetId: Int,
+        val minMsgId: Int,
+        val newestMsgId: Int,
+        val scannedMessages: Int,
+        val newItemsAdded: Int,
+        val totalBytes: Long,
+        val batchNumber: Int
+    )
+
+    private fun loadScanCheckpoint(channelId: Long): ScanCheckpoint? {
+        val raw = prefs.getString("scan_checkpoint_$channelId", null) ?: return null
+        return try {
+            val o = JSONObject(raw)
+            val cp = ScanCheckpoint(
+                nextOffsetId = o.optInt("nextOffsetId", 0),
+                minMsgId = o.optInt("minMsgId", 0),
+                newestMsgId = o.optInt("newestMsgId", 0),
+                scannedMessages = o.optInt("scannedMessages", 0),
+                newItemsAdded = o.optInt("newItemsAdded", 0),
+                totalBytes = o.optLong("totalBytes", 0L),
+                batchNumber = o.optInt("batchNumber", 0)
+            )
+            if (cp.nextOffsetId > 0) cp else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun saveScanCheckpoint(channelId: Long, cp: ScanCheckpoint) {
+        try {
+            val o = JSONObject()
+                .put("nextOffsetId", cp.nextOffsetId)
+                .put("minMsgId", cp.minMsgId)
+                .put("newestMsgId", cp.newestMsgId)
+                .put("scannedMessages", cp.scannedMessages)
+                .put("newItemsAdded", cp.newItemsAdded)
+                .put("totalBytes", cp.totalBytes)
+                .put("batchNumber", cp.batchNumber)
+            prefs.edit().putString("scan_checkpoint_$channelId", o.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun clearScanCheckpoint(channelId: Long) {
+        prefs.edit().remove("scan_checkpoint_$channelId").apply()
+    }
+
+    /** Channels with an unfinished scan waiting to resume. */
+    fun pendingScanCheckpoints(): Map<Long, ScanCheckpoint> =
+        channels.keys.mapNotNull { id -> loadScanCheckpoint(id)?.let { id to it } }.toMap()
+
     private val channels = ConcurrentHashMap<Long, ChannelInfo>()
     private val mediaIndex = ConcurrentHashMap<String, MediaItem>()
     private val unmatchedIndex = ConcurrentHashMap<String, UnmatchedItem>()
@@ -242,6 +297,23 @@ class TelegramClientManager(private val context: Context) {
                 Log.w(TAG, "Background Python warm-up / profile refresh: ${e.message}")
             }
         }
+        // Surface unfinished scans so the Channels screen shows
+        // "paused, will resume" instead of looking complete.
+        channels.values.forEach { ch ->
+            loadScanCheckpoint(ch.id)?.let { cp ->
+                _scanProgress.value = _scanProgress.value + (ch.id to ScanProgressState(
+                    channelId = ch.id,
+                    channelTitle = ch.title,
+                    scannedMessages = cp.scannedMessages,
+                    indexedMedia = 0,
+                    totalBytes = cp.totalBytes,
+                    currentBatch = cp.batchNumber,
+                    isScanning = false,
+                    statusMessage = "Scan paused at batch #${cp.batchNumber} " +
+                        "(${cp.scannedMessages} messages checked) - scan again to resume where it stopped"
+                ))
+            }
+        }
         startAutoScanLoop()
         startAutoBackupLoop()
     }
@@ -264,7 +336,7 @@ class TelegramClientManager(private val context: Context) {
                         if (activeScanJobs.containsKey(ch.id)) continue
 
                         val maxKnown = getMaxKnownMessageId(ch.id)
-                        if (maxKnown > 0) {
+                        if (maxKnown > 0 || loadScanCheckpoint(ch.id) != null) {
                             try {
                                 scanChannelLive(ch.id, incremental = true)
                             } catch (e: Exception) {
@@ -1929,6 +2001,7 @@ class TelegramClientManager(private val context: Context) {
 
     fun removeChannel(channelId: Long) {
         stopChannelScan(channelId)
+        clearScanCheckpoint(channelId)
         channels.remove(channelId)
         saveChannels()
         val toRemove = mediaIndex.values.filter { it.channelId == channelId }.map { it.id }
@@ -1960,6 +2033,7 @@ class TelegramClientManager(private val context: Context) {
 
     suspend fun rescanFromScratch(channelId: Long): Result<Int> = withContext(Dispatchers.IO) {
         stopChannelScan(channelId)
+        clearScanCheckpoint(channelId)
         val toRemove = mediaIndex.values.filter { it.channelId == channelId }.map { it.id }
         toRemove.forEach { mediaIndex.remove(it) }
         saveMediaIndex()
@@ -2378,14 +2452,24 @@ class TelegramClientManager(private val context: Context) {
             val animePref = prefs.getString("anime_metadata_preference", "seasonal") ?: "seasonal"
             val animeMode = prefs.getString("anime_provider_mode", "hybrid") ?: "hybrid"
 
-            val minMsgId = if (incremental) getMaxKnownMessageId(channelId) else 0
-            var newestEncounteredMsgId = 0
+            // Resume an unfinished scan from its checkpoint. A full
+            // (non-incremental) scan always starts fresh; an
+            // incremental scan first finishes the interrupted walk
+            // (same lower bound), so older messages are never missed
+            // and already-scanned batches are not repeated.
+            val checkpoint = if (incremental) loadScanCheckpoint(channelId) else null
+            if (!incremental) clearScanCheckpoint(channelId)
+            val resumed = checkpoint != null
+            val minMsgId = checkpoint?.minMsgId
+                ?: if (incremental) getMaxKnownMessageId(channelId) else 0
+            var newestEncounteredMsgId = checkpoint?.newestMsgId ?: 0
 
-            var offsetId = 0
-            var totalMessagesScanned = 0
-            var newItemsAdded = 0
-            var totalBytesScanned = 0L
-            var batchNumber = 0
+            var offsetId = checkpoint?.nextOffsetId ?: 0
+            var totalMessagesScanned = checkpoint?.scannedMessages ?: 0
+            var newItemsAdded = checkpoint?.newItemsAdded ?: 0
+            var totalBytesScanned = checkpoint?.totalBytes ?: 0L
+            var batchNumber = checkpoint?.batchNumber ?: 0
+            var scanCompleted = false
             val batchSize = 100
             val splitGroupsMap = mutableMapOf<String, MutableList<SplitPart>>()
 
@@ -2394,19 +2478,21 @@ class TelegramClientManager(private val context: Context) {
                 splitGroupsMap[item.fileName] = item.parts.toMutableList()
             }
 
-            val initialStatus = if (incremental && minMsgId > 0) {
-                "Checking for new videos (since msg #$minMsgId)..."
-            } else {
-                "Starting channel scan..."
+            val initialStatus = when {
+                resumed -> "Resuming scan from batch #${batchNumber + 1} " +
+                    "($totalMessagesScanned messages already checked)..."
+                incremental && minMsgId > 0 ->
+                    "Checking for new videos (since msg #$minMsgId)..."
+                else -> "Starting channel scan..."
             }
 
             val initialProgress = ScanProgressState(
                 channelId = channelId,
                 channelTitle = ch?.title ?: "Channel",
-                scannedMessages = 0,
+                scannedMessages = totalMessagesScanned,
                 indexedMedia = mediaIndex.values.count { it.channelId == channelId },
                 totalBytes = totalBytesScanned,
-                currentBatch = 0,
+                currentBatch = batchNumber,
                 isScanning = true,
                 statusMessage = initialStatus
             )
@@ -2524,6 +2610,12 @@ class TelegramClientManager(private val context: Context) {
                             dateAdded = mObj.optLong("dateAdded", System.currentTimeMillis()),
                             rating = mObj.optDouble("rating", 0.0)
                         )
+
+                        // Never overwrite a manual match on rescan/resume.
+                        if (mediaIndex[item.id]?.isManuallyMatched == true) {
+                            unmatchedIndex.remove("unmatched_${item.channelId}_${item.messageId}")
+                            continue
+                        }
 
                         // Enrich metadata
                         metadataEnricher.enrich(
@@ -2661,8 +2753,8 @@ class TelegramClientManager(private val context: Context) {
                             parts = computedParts
                         )
 
-                        // Enrich metadata
-                        metadataEnricher.enrich(
+                        // Enrich metadata (manual matches keep their metadata)
+                        if (!splitItem.isManuallyMatched) metadataEnricher.enrich(
                             item = splitItem,
                             isAnimeChannel = isAnime,
                             tmdbKey = tmdbKey,
@@ -2764,12 +2856,29 @@ class TelegramClientManager(private val context: Context) {
                 onProgress(batchDoneProgress)
 
                 // Check termination conditions
-                if (!hasMore || lastMsgId <= 0 || messagesScanned == 0 || (incremental && reachedMin)) {
+                if (!hasMore || lastMsgId <= 0 || messagesScanned == 0 || reachedMin) {
+                    scanCompleted = true
+                    clearScanCheckpoint(channelId)
                     Log.i(TAG, "Completed scan of channel $channelId. Total scanned: $totalMessagesScanned messages")
                     break
                 }
 
                 offsetId = lastMsgId
+                // Persist exactly where the walk stopped. If the app
+                // is killed now, the next scan resumes at offsetId
+                // instead of restarting or skipping the older half.
+                saveScanCheckpoint(
+                    channelId,
+                    ScanCheckpoint(
+                        nextOffsetId = offsetId,
+                        minMsgId = minMsgId,
+                        newestMsgId = newestEncounteredMsgId,
+                        scannedMessages = totalMessagesScanned,
+                        newItemsAdded = newItemsAdded,
+                        totalBytes = totalBytesScanned,
+                        batchNumber = batchNumber
+                    )
+                )
 
                 // Polite cooperative delay between batches to avoid Telegram FloodWait
                 delay(250L)
@@ -2791,7 +2900,10 @@ class TelegramClientManager(private val context: Context) {
                 saveChannels()
             }
 
-            val finalStatus = if (incremental && minMsgId > 0) {
+            val finalStatus = if (!scanCompleted) {
+                "Scan paused at batch #$batchNumber ($totalMessagesScanned messages checked) - " +
+                    "scan again to resume where it stopped"
+            } else if (incremental && minMsgId > 0) {
                 if (newItemsAdded > 0) {
                     "Sync complete: +$newItemsAdded new video(s) added ($finalCount total)"
                 } else {
