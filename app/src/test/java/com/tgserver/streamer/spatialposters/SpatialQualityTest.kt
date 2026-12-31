@@ -104,4 +104,18 @@ class SpatialQualityTest {
         assertEquals("1080p", result[0].resolution)
         assertTrue(SpatialQuality.compute(listOf(item("Movie.WEB-DL.mkv"))).isEmpty())
     }
+
+    @Test
+    fun `malformed imdb id is dropped and never sent`() {
+        val withTmdb = SpatialQuality.compute(
+            listOf(item("Movie.1080p.WEB-DL.mkv", tmdbId = 603, imdbId = "603"))
+        )
+        assertEquals(1, withTmdb.size)
+        assertEquals(null, withTmdb[0].imdbId)
+        // No TMDB id and no valid IMDb id: nothing the server can key on.
+        val noIds = SpatialQuality.compute(
+            listOf(item("Movie.1080p.WEB-DL.mkv", tmdbId = null, imdbId = "not-an-id"))
+        )
+        assertTrue(noIds.isEmpty())
+    }
 }

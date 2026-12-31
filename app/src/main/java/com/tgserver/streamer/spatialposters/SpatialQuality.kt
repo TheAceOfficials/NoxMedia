@@ -31,6 +31,8 @@ data class TitleQuality(
  */
 object SpatialQuality {
 
+    private val IMDB_ID_REGEX = Regex("^tt\\d{7,10}$")
+
     private val RESOLUTION_RANK = mapOf(
         "SD" to 1, "720p" to 2, "1080p" to 3, "1440p" to 4, "4K" to 5
     )
@@ -65,7 +67,8 @@ object SpatialQuality {
         for (item in items) {
             val type = syncType(item) ?: continue
             val tmdbId = item.tmdbId?.takeIf { it > 0 }
-            val imdbId = item.imdbId?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            val imdbId = item.imdbId?.trim()?.lowercase()
+                ?.takeIf { IMDB_ID_REGEX.matches(it) }
             if (tmdbId == null && imdbId == null) continue
             if (detectFileQuality(item) == null) continue
 
@@ -102,7 +105,7 @@ object SpatialQuality {
         val type = syncType(items.first()) ?: return null
         val tmdbId = items.firstNotNullOfOrNull { it.tmdbId?.takeIf { id -> id > 0 } }
         val imdbId = items.firstNotNullOfOrNull {
-            it.imdbId?.trim()?.lowercase()?.takeIf { id -> id.isNotBlank() }
+            it.imdbId?.trim()?.lowercase()?.takeIf { id -> IMDB_ID_REGEX.matches(id) }
         }
         if (tmdbId == null && imdbId == null) return null
 
