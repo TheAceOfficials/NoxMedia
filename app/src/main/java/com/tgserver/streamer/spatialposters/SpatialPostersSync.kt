@@ -30,7 +30,9 @@ data class SpatialPostersState(
  */
 object SpatialPostersSync {
 
-    const val DEFAULT_BASE_URL = "https://spatialposters-two.vercel.app"
+    // No shipped default: each user connects their own SpatialPosters
+    // instance, so the URL field starts blank until they enter one.
+    const val DEFAULT_BASE_URL = ""
 
     private const val PREFS = "spatialposters_sync"
     private const val KEY_BASE_URL = "base_url"
@@ -106,7 +108,11 @@ object SpatialPostersSync {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val token = prefs.getString(KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("Not connected to SpatialPosters."))
-        val baseUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
+        val baseUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL)
+            ?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(
+                IllegalStateException("Enter your SpatialPosters URL and connect again.")
+            )
         return try {
             val array = JSONArray()
             for (title in titles) {
@@ -136,6 +142,7 @@ object SpatialPostersSync {
                 val accepted = try {
                     val json = JSONObject(text)
                     when {
+                        json.has("stored") -> json.optInt("stored", titles.size)
                         json.has("count") -> json.optInt("count", titles.size)
                         json.has("synced") -> json.optInt("synced", titles.size)
                         json.has("titles") -> json.optInt("titles", titles.size)
@@ -170,7 +177,7 @@ object SpatialPostersSync {
 
     fun normalizeBaseUrl(input: String): String? {
         val clean = input.trim().trimEnd('/')
-        if (clean.isBlank()) return DEFAULT_BASE_URL
+        if (clean.isBlank()) return null
         val lower = clean.lowercase()
         if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
         if (clean.any { it.isWhitespace() }) return null

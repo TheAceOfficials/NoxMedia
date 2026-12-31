@@ -1296,7 +1296,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                         value = spatialBaseUrlInput,
                         onValueChange = { spatialBaseUrlInput = it },
                         label = "SpatialPosters URL",
-                        placeholder = "https://spatialposters-two.vercel.app",
+                        placeholder = "https://your-spatialposters.vercel.app",
                         isMonospace = true,
                         singleLine = true
                     )
