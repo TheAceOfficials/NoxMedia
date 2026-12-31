@@ -47,38 +47,23 @@ object WhatsNewRepository {
 
     val currentRelease: WhatsNewRelease = WhatsNewRelease(
         version = "1.5",
-        releaseTitle = "Streaming Pipeline Upgrade & Better Infuse Support",
+        releaseTitle = "SpatialPosters Quality Sync",
         releaseDate = "December 2026",
         items = listOf(
             WhatsNewItem(
-                category = ChangeCategory.IMPROVEMENT,
-                title = "Major streaming pipeline upgrade",
-                description = "Faster, steadier sustained playback speeds with smarter buffering, so high-bitrate files keep the player buffer healthy instead of draining it."
+                category = ChangeCategory.NEW,
+                title = "SpatialPosters quality sync",
+                description = "Connect SpatialPosters in Settings with a pairing code and NoxMedia sends the real quality of your library, so poster badges match your files."
             ),
             WhatsNewItem(
                 category = ChangeCategory.NEW,
-                title = "Configurable parallel sessions",
-                description = "New Sessions setting (3-8, default 6) in Settings. More parallel Telegram sessions means higher streaming throughput on fast connections."
+                title = "Automatic sync after scans",
+                description = "Quality syncs after library scans and from the new Sync now button. Posters keep the last synced quality while the server is off."
             ),
             WhatsNewItem(
                 category = ChangeCategory.IMPROVEMENT,
-                title = "Smoother seeking and pause-resume",
-                description = "Rapid seeks, long pauses and reconnects are handled cleanly without orphan streams competing for bandwidth."
-            ),
-            WhatsNewItem(
-                category = ChangeCategory.FIX,
-                title = "Infuse fresh-connect fixed",
-                description = "Adding NoxMedia as a new Jellyfin server in Infuse works reliably again, including Library Mode and InfuseSync."
-            ),
-            WhatsNewItem(
-                category = ChangeCategory.IMPROVEMENT,
-                title = "Library Mode now recommended in Infuse",
-                description = "Turn Library Mode ON in Infuse server settings for the better experience, with full library sync and shelves."
-            ),
-            WhatsNewItem(
-                category = ChangeCategory.FIX,
-                title = "Privacy: sensitive headers redacted in logs",
-                description = "Exported logs no longer contain player authorization tokens."
+                title = "Private by design",
+                description = "Only title IDs and quality are sent. File names, channels, sessions and API keys never leave your device."
             )
         )
     )
