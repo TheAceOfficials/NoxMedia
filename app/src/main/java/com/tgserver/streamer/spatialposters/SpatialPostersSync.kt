@@ -26,7 +26,9 @@ data class SpatialPostersState(
  * reaches into the local network, so posters keep working while this
  * server is off. The sync token lives in its own SharedPreferences file:
  * it is not part of ServerConfig, so it is never synced, backed up or
- * returned by any local API, and it is never logged.
+ * returned by any local API, and it is never logged. Only the instance
+ * URL and the connected flag travel in the cloud backup, so a new device
+ * restores the URL ready-filled and pairs once with its own code.
  */
 object SpatialPostersSync {
 
@@ -40,6 +42,10 @@ object SpatialPostersSync {
     private const val KEY_LAST_SYNC_AT = "last_sync_at"
     private const val KEY_LAST_TITLE_COUNT = "last_title_count"
     private const val KEY_STATUS = "status_text"
+    // Set when the connection arrived via cloud restore (or was paired
+    // here), so re-exporting the backup keeps the connected flag even on
+    // a device that has not paired locally yet. Never holds the token.
+    private const val KEY_SYNCED_CONNECTED = "synced_connected"
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -91,6 +97,7 @@ object SpatialPostersSync {
                 context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                     .putString(KEY_BASE_URL, baseUrl)
                     .putString(KEY_TOKEN, token)
+                    .putBoolean(KEY_SYNCED_CONNECTED, true)
                     .putString(KEY_STATUS, "Connected — sync to send library quality")
                     .apply()
                 Result.success(Unit)
@@ -169,10 +176,61 @@ object SpatialPostersSync {
     fun disconnect(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove(KEY_TOKEN)
+            .putBoolean(KEY_SYNCED_CONNECTED, false)
             .putLong(KEY_LAST_SYNC_AT, 0L)
             .putInt(KEY_LAST_TITLE_COUNT, 0)
             .putString(KEY_STATUS, "Not connected")
             .apply()
+    }
+
+    /**
+     * The part of the connection that is safe to put in the cloud
+     * backup: instance URL + connected flag. The sync token is
+     * deliberately not included; every device pairs on its own.
+     */
+    fun portableConnection(context: Context): Pair<String, Boolean> {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val url = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL).orEmpty()
+        val connected = !prefs.getString(KEY_TOKEN, null).isNullOrBlank() ||
+            prefs.getBoolean(KEY_SYNCED_CONNECTED, false)
+        return url to connected
+    }
+
+    /**
+     * Apply a connection restored from the cloud backup. Stores the URL
+     * so it never has to be typed again on this device. A local token is
+     * never created, replaced or deleted here: if this device has not
+     * paired yet, the status asks for a pairing code once. Returns true
+     * when the stored connection actually changed.
+     */
+    fun applySyncedConnection(
+        context: Context,
+        baseUrlInput: String,
+        connected: Boolean
+    ): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val currentUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL).orEmpty()
+        val hasToken = !prefs.getString(KEY_TOKEN, null).isNullOrBlank()
+        val editor = prefs.edit()
+        var changed = false
+        val restoredUrl = normalizeBaseUrl(baseUrlInput)
+        if (restoredUrl != null && restoredUrl != currentUrl) {
+            editor.putString(KEY_BASE_URL, restoredUrl)
+            changed = true
+        }
+        if (prefs.getBoolean(KEY_SYNCED_CONNECTED, false) != connected) {
+            editor.putBoolean(KEY_SYNCED_CONNECTED, connected)
+            changed = true
+        }
+        if (connected && !hasToken && restoredUrl != null) {
+            editor.putString(
+                KEY_STATUS,
+                "URL restored from cloud sync — enter a pairing code once on this device to connect."
+            )
+            changed = true
+        }
+        if (changed) editor.apply()
+        return changed
     }
 
     fun normalizeBaseUrl(input: String): String? {

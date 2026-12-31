@@ -286,6 +286,9 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             val context = getApplication<Application>().applicationContext
             val result = SpatialPostersSync.pair(context, code, baseUrl)
             if (result.isSuccess) {
+                // Push the new connection (URL only, never the token)
+                // into the cloud backup so other devices restore it.
+                triggerAutoCloudBackupDebounced()
                 // First sync right away so posters get quality without an
                 // extra tap. Runs inline: this coroutine is already the
                 // tracked sync job, so it must not re-enter the guard below.
@@ -367,6 +370,8 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
         val context = getApplication<Application>().applicationContext
         SpatialPostersSync.disconnect(context)
         _spatialPostersState.value = SpatialPostersSync.state(context)
+        // Keep the cloud backup's connected flag in step.
+        triggerAutoCloudBackupDebounced()
     }
 
     private fun postSyncProgress(isSyncing: Boolean, message: String, isSuccess: Boolean? = null, autoDismissMs: Long? = null) {
@@ -2103,6 +2108,18 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             put("diskCacheMb", cfg.diskCacheMb)
             put("backupDestination", cfg.backupDestination)
             put("aiProvider", cfg.aiProvider)
+            // SpatialPosters connection travels with the backup so the
+            // URL never has to be re-entered on another device. Only the
+            // URL and connected flag: the sync token stays on this
+            // device, every device pairs with its own code.
+            val (spatialUrl, spatialConnected) =
+                SpatialPostersSync.portableConnection(getApplication<Application>().applicationContext)
+            if (spatialUrl.isNotBlank() || spatialConnected) {
+                put("spatialPosters", JSONObject().apply {
+                    put("baseUrl", spatialUrl)
+                    put("connected", spatialConnected)
+                })
+            }
             val lifetimeTrafficBytes = com.tgserver.streamer.server.StreamTrafficStats.getLifetimeBytes()
             put("lifetimeTrafficBytes", lifetimeTrafficBytes)
         }
@@ -2178,6 +2195,21 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                     openRouterApiKey = settingsObj.optString("openRouterApiKey", cur.openRouterApiKey)
                 )
                 saveStoredConfig(updated)
+                // SpatialPosters URL/connected flag from the backup.
+                // Older backups have no such field and restore exactly
+                // as before; the local sync token is never touched.
+                settingsObj.optJSONObject("spatialPosters")?.let { spatial ->
+                    val changed = SpatialPostersSync.applySyncedConnection(
+                        getApplication<Application>().applicationContext,
+                        spatial.optString("baseUrl", ""),
+                        spatial.optBoolean("connected", false)
+                    )
+                    if (changed) {
+                        _spatialPostersState.value = SpatialPostersSync.state(
+                            getApplication<Application>().applicationContext
+                        )
+                    }
+                }
                 if (rawDest.isNotBlank()) {
                     prefs.edit().putString("backup_destination", rawDest).apply()
                 }

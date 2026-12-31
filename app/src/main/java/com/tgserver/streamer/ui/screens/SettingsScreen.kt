@@ -1274,7 +1274,7 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                 onToggleExpand = { expandedSpatialPosters = !expandedSpatialPosters }
             ) {
                 Text(
-                    text = "Connect SpatialPosters once and NoxMedia sends the real quality of your library (for example 4K Dolby Vision) so poster badges match your files. Only title IDs and quality are sent — never file names, channels, sessions or API keys. Sync runs after library scans and whenever you tap Sync now, and posters keep the last synced quality while this server is off.",
+                    text = "Connect SpatialPosters once and NoxMedia sends the real quality of your library (for example 4K Dolby Vision) so poster badges match your files. Only title IDs and quality are sent — never file names, channels, sessions or API keys. Sync runs after library scans and whenever you tap Sync now, and posters keep the last synced quality while this server is off. The instance URL also travels in your cloud backup, so other devices restore it ready-filled; the sync token never leaves this device, each device pairs once with its own code.",
                     color = Color(0xFFA0A3B0),
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp
