@@ -115,6 +115,12 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
     var expandedMetadata by remember { mutableStateOf(false) }
     var expandedAiEngine by remember { mutableStateOf(false) }
     var expandedArtworks by remember { mutableStateOf(false) }
+    var expandedSpatialPosters by remember { mutableStateOf(false) }
+    val spatialPostersState by viewModel.spatialPostersState.collectAsState()
+    var spatialPairingCode by remember { mutableStateOf("") }
+    var spatialBaseUrlInput by remember(spatialPostersState.baseUrl) {
+        mutableStateOf(spatialPostersState.baseUrl)
+    }
     var expandedServer by remember { mutableStateOf(false) }
     var expandedMediaServer by remember { mutableStateOf(false) }
     var expandedStorage by remember { mutableStateOf(false) }
@@ -1252,6 +1258,122 @@ fun SettingsScreen(viewModel: MainAppViewModel) {
                     modifier = Modifier.fillMaxWidth(),
                     variant = NothingButtonVariant.Secondary,
                     height = 42.dp
+                )
+            }
+
+            // ==================== 4B. SPATIALPOSTERS QUALITY SYNC ====================
+            MinimalSettingsCard(
+                icon = Icons.Default.Sync,
+                title = "SpatialPosters",
+                subtitle = if (spatialPostersState.isConnected) {
+                    "Connected • ${spatialPostersState.lastTitleCount} titles synced"
+                } else {
+                    "Send real library quality to your posters"
+                },
+                isExpanded = expandedSpatialPosters,
+                onToggleExpand = { expandedSpatialPosters = !expandedSpatialPosters }
+            ) {
+                Text(
+                    text = "Connect SpatialPosters once and NoxMedia sends the real quality of your library (for example 4K Dolby Vision) so poster badges match your files. Only title IDs and quality are sent — never file names, channels, sessions or API keys. Sync runs after library scans and whenever you tap Sync now, and posters keep the last synced quality while this server is off.",
+                    color = Color(0xFFA0A3B0),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (!spatialPostersState.isConnected) {
+                    NothingTextField(
+                        value = spatialPairingCode,
+                        onValueChange = { spatialPairingCode = it.uppercase() },
+                        label = "Pairing code",
+                        placeholder = "NX-0000-0000",
+                        isMonospace = true,
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    NothingTextField(
+                        value = spatialBaseUrlInput,
+                        onValueChange = { spatialBaseUrlInput = it },
+                        label = "SpatialPosters URL",
+                        placeholder = "https://spatialposters-two.vercel.app",
+                        isMonospace = true,
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Get a pairing code in SpatialPosters Settings. Self-hosters can change the URL to their own instance.",
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    NothingPillButton(
+                        text = if (spatialPostersState.isBusy) "Connecting..." else "Connect →",
+                        onClick = {
+                            viewModel.connectSpatialPosters(spatialPairingCode, spatialBaseUrlInput)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !spatialPostersState.isBusy && spatialPairingCode.isNotBlank(),
+                        isLoading = spatialPostersState.isBusy,
+                        variant = NothingButtonVariant.Secondary,
+                        height = 42.dp
+                    )
+                } else {
+                    val lastSyncText = if (spatialPostersState.lastSyncAt > 0L) {
+                        val elapsedSec = (System.currentTimeMillis() - spatialPostersState.lastSyncAt) / 1000
+                        val ago = when {
+                            elapsedSec < 60 -> "just now"
+                            elapsedSec < 3600 -> "${elapsedSec / 60}m ago"
+                            elapsedSec < 86400 -> "${elapsedSec / 3600}h ago"
+                            else -> "${elapsedSec / 86400}d ago"
+                        }
+                        "Last sync $ago • ${spatialPostersState.lastTitleCount} titles"
+                    } else {
+                        "Connected • not synced yet"
+                    }
+                    Text(
+                        text = lastSyncText,
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = spatialPostersState.baseUrl,
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    NothingPillButton(
+                        text = if (spatialPostersState.isBusy) "Syncing..." else "Sync now →",
+                        onClick = { viewModel.syncSpatialPostersNow() },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !spatialPostersState.isBusy,
+                        isLoading = spatialPostersState.isBusy,
+                        variant = NothingButtonVariant.Secondary,
+                        height = 42.dp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    NothingPillButton(
+                        text = "Disconnect",
+                        onClick = { viewModel.disconnectSpatialPosters() },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !spatialPostersState.isBusy,
+                        variant = NothingButtonVariant.Ghost,
+                        height = 42.dp
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = spatialPostersState.statusText,
+                    color = TextSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
                 )
             }
 

@@ -56,6 +56,9 @@ import com.tgserver.streamer.data.model.CatalogFilterCriteria
 import com.tgserver.streamer.data.model.AiProvider
 import com.tgserver.streamer.data.model.TmdbPersonItem
 import com.tgserver.streamer.data.model.TmdbCompanyItem
+import com.tgserver.streamer.spatialposters.SpatialPostersState
+import com.tgserver.streamer.spatialposters.SpatialPostersSync
+import com.tgserver.streamer.spatialposters.SpatialQuality
 import com.tgserver.streamer.data.repository.CatalogRepository
 import com.tgserver.streamer.data.ai.CatalogAiService
 import com.tgserver.streamer.data.ai.GeneratedCatalogResult
@@ -264,6 +267,106 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
     fun dismissCloudSyncProgress() {
         syncDismissJob?.cancel()
         _cloudSyncProgress.value = null
+    }
+
+    // --- SpatialPosters quality sync (isolated; never touches streaming) ---
+
+    private val _spatialPostersState = MutableStateFlow(
+        SpatialPostersSync.state(application.applicationContext)
+    )
+    val spatialPostersState: StateFlow<SpatialPostersState> = _spatialPostersState.asStateFlow()
+    private var spatialSyncJob: Job? = null
+
+    fun connectSpatialPosters(code: String, baseUrl: String) {
+        if (spatialSyncJob?.isActive == true) return
+        _spatialPostersState.value = _spatialPostersState.value.copy(
+            isBusy = true, statusText = "Connecting to SpatialPosters..."
+        )
+        spatialSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>().applicationContext
+            val result = SpatialPostersSync.pair(context, code, baseUrl)
+            if (result.isSuccess) {
+                // First sync right away so posters get quality without an
+                // extra tap. Runs inline: this coroutine is already the
+                // tracked sync job, so it must not re-enter the guard below.
+                _spatialPostersState.value = SpatialPostersSync.state(context).copy(
+                    isBusy = true, statusText = "Connected — syncing library quality..."
+                )
+                try {
+                    val titles = SpatialQuality.compute(tgClient.getAllMediaItems())
+                    val syncResult = SpatialPostersSync.sync(context, titles)
+                    _spatialPostersState.value = if (syncResult.isSuccess) {
+                        SpatialPostersSync.state(context)
+                    } else {
+                        SpatialPostersSync.state(context).copy(
+                            statusText = syncResult.exceptionOrNull()?.message
+                                ?: "Connected, but the first sync failed. Tap Sync now."
+                        )
+                    }
+                } catch (e: Exception) {
+                    _spatialPostersState.value = SpatialPostersSync.state(context).copy(
+                        statusText = "Connected, but the first sync failed. Tap Sync now."
+                    )
+                }
+            } else {
+                _spatialPostersState.value = SpatialPostersSync.state(context).copy(
+                    statusText = result.exceptionOrNull()?.message
+                        ?: "Pairing failed. Generate a new code and try again."
+                )
+            }
+        }
+    }
+
+    fun syncSpatialPostersNow(manual: Boolean = true) {
+        if (spatialSyncJob?.isActive == true) return
+        val context = getApplication<Application>().applicationContext
+        if (!SpatialPostersSync.state(context).isConnected) {
+            if (manual) {
+                _spatialPostersState.value = SpatialPostersSync.state(context).copy(
+                    statusText = "Not connected. Enter a pairing code from SpatialPosters Settings."
+                )
+            }
+            return
+        }
+        _spatialPostersState.value = _spatialPostersState.value.copy(
+            isBusy = true, statusText = "Syncing library quality to SpatialPosters..."
+        )
+        spatialSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val titles = SpatialQuality.compute(tgClient.getAllMediaItems())
+                val result = SpatialPostersSync.sync(context, titles)
+                _spatialPostersState.value = if (result.isSuccess) {
+                    SpatialPostersSync.state(context)
+                } else {
+                    SpatialPostersSync.state(context).copy(
+                        statusText = result.exceptionOrNull()?.message
+                            ?: "Sync failed. Try Sync now again."
+                    )
+                }
+            } catch (e: Exception) {
+                // Sync is best-effort: a failure only updates this status
+                // text and can never break scanning or streaming.
+                _spatialPostersState.value = SpatialPostersSync.state(context).copy(
+                    statusText = "Sync failed. Your library and streaming are unaffected."
+                )
+            }
+        }
+    }
+
+    /** Fire-and-forget sync after a library scan completes. */
+    fun syncSpatialPostersAfterScan() {
+        val context = getApplication<Application>().applicationContext
+        if (SpatialPostersSync.state(context).isConnected) {
+            syncSpatialPostersNow(manual = false)
+        }
+    }
+
+    fun disconnectSpatialPosters() {
+        spatialSyncJob?.cancel()
+        spatialSyncJob = null
+        val context = getApplication<Application>().applicationContext
+        SpatialPostersSync.disconnect(context)
+        _spatialPostersState.value = SpatialPostersSync.state(context)
     }
 
     private fun postSyncProgress(isSyncing: Boolean, message: String, isSuccess: Boolean? = null, autoDismissMs: Long? = null) {
@@ -664,6 +767,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     Toast.makeText(getApplication(), "✓ ${ch?.title ?: "Channel"} is up to date ($totalCount videos)", Toast.LENGTH_SHORT).show()
                 }
+                syncSpatialPostersAfterScan()
             } else {
                 val err = res.exceptionOrNull()?.message ?: "Scan failed"
                 Toast.makeText(getApplication(), "Error: $err", Toast.LENGTH_LONG).show()
@@ -701,6 +805,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 Toast.makeText(getApplication(), "✓ All channels are up to date", Toast.LENGTH_SHORT).show()
             }
+            syncSpatialPostersAfterScan()
         }
     }
 
@@ -716,6 +821,7 @@ class MainAppViewModel(application: Application) : AndroidViewModel(application)
                     triggerAutoCloudBackupDebounced(4000L)
                 }
                 Toast.makeText(getApplication(), "✓ Clean rescan: $count videos found for ${ch?.title ?: "channel"}", Toast.LENGTH_SHORT).show()
+                syncSpatialPostersAfterScan()
             } else {
                 Toast.makeText(getApplication(), "Rescan failed: ${res.exceptionOrNull()?.message}", Toast.LENGTH_SHORT).show()
             }
