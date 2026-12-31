@@ -1401,6 +1401,18 @@ private fun SettingsPage(
                 style = MaterialTheme.typography.bodyMedium,
                 color = NoxColors.TextSecondary,
             )
+            if (settings.spatialPostersUrl.isNotBlank()) {
+                Text(
+                    "SpatialPosters: ${settings.spatialPostersUrl}" +
+                        if (settings.spatialPostersConnected) {
+                            " (connected on your other device)"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NoxColors.TextTertiary,
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),

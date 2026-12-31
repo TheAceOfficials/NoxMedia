@@ -74,6 +74,16 @@ object DesktopSync {
                 addProperty("streamSessionCount", settings.sessionCount)
                 addProperty("cloudSyncLibrary", settings.autoSync)
                 addProperty("autoBackupEnabled", settings.autoSync)
+                // SpatialPosters URL + connected flag only; the sync
+                // token never travels in the backup.
+                if (settings.spatialPostersUrl.isNotBlank() ||
+                    settings.spatialPostersConnected
+                ) {
+                    add("spatialPosters", JsonObject().apply {
+                        addProperty("baseUrl", settings.spatialPostersUrl)
+                        addProperty("connected", settings.spatialPostersConnected)
+                    })
+                }
             })
             add("channels", channels)
             addProperty("mediaCount", account.items.size)
@@ -236,6 +246,17 @@ object DesktopSync {
                     .coerceIn(3, 8),
                 autoSync = settingsObj.bool("cloudSyncLibrary", settings.autoSync),
             )
+            // SpatialPosters connection from the backup. Older backups
+            // have no such field and leave the local value untouched.
+            val spatial = settingsObj.get("spatialPosters")
+                ?.takeIf { it.isJsonObject }?.asJsonObject
+            if (spatial != null) {
+                val restoredUrl = normalizeSpatialUrl(spatial.str("baseUrl"))
+                updated = updated.copy(
+                    spatialPostersUrl = restoredUrl ?: updated.spatialPostersUrl,
+                    spatialPostersConnected = spatial.bool("connected"),
+                )
+            }
         }
         return RestoreOutcome(
             settings = updated,
@@ -245,5 +266,17 @@ object DesktopSync {
                 "($itemsAdded new).",
             payloadTimestamp = payloadTs,
         )
+    }
+
+    /** Same acceptance rule as the Android app's URL normalizer. */
+    private fun normalizeSpatialUrl(input: String): String? {
+        val clean = input.trim().trimEnd('/')
+        if (clean.isBlank()) return null
+        val lower = clean.lowercase()
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
+        if (clean.any { it.isWhitespace() }) return null
+        val host = clean.substringAfter("://").substringBefore('/').substringBefore(':')
+        if (host.isBlank() || !host.contains('.') && host != "localhost") return null
+        return clean
     }
 }

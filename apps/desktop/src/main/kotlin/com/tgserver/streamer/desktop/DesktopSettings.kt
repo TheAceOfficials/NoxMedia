@@ -14,6 +14,12 @@ data class DesktopSettings(
     val bridgeDir: String = AppPaths.detectBridgeDir()?.absolutePath.orEmpty(),
     val autoSync: Boolean = true,
     val lastSyncAt: Long = 0L,
+    // SpatialPosters connection restored from / sent to the cloud
+    // backup. URL + connected flag only; the sync token never syncs
+    // and desktop does not pair, it just carries the connection so a
+    // backup made here does not wipe it for other devices.
+    val spatialPostersUrl: String = "",
+    val spatialPostersConnected: Boolean = false,
 ) {
     fun save() {
         AppPaths.ensureDirectories()
@@ -24,6 +30,8 @@ data class DesktopSettings(
         props.setProperty("bridgeDir", bridgeDir)
         props.setProperty("autoSync", autoSync.toString())
         props.setProperty("lastSyncAt", lastSyncAt.toString())
+        props.setProperty("spatialPostersUrl", spatialPostersUrl)
+        props.setProperty("spatialPostersConnected", spatialPostersConnected.toString())
         AppPaths.settingsFile.outputStream().use { out ->
             props.store(out, "NoxMedia Desktop settings")
         }
@@ -50,6 +58,12 @@ data class DesktopSettings(
                     ?: defaults.autoSync,
                 lastSyncAt = props.getProperty("lastSyncAt")?.toLongOrNull()
                     ?: defaults.lastSyncAt,
+                spatialPostersUrl = props.getProperty("spatialPostersUrl")
+                    ?: defaults.spatialPostersUrl,
+                spatialPostersConnected =
+                    props.getProperty("spatialPostersConnected")
+                        ?.toBooleanStrictOrNull()
+                        ?: defaults.spatialPostersConnected,
             )
         }
     }
